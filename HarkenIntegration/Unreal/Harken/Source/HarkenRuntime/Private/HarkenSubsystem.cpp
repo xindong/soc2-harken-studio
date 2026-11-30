@@ -11,6 +11,8 @@
 #include "HarkenLog.h"
 #include "HarkenNative.h"
 #include "HarkenOutput.h"
+#include "HarkenUpdateThread.h"
+#include "Misc/ScopeLock.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
@@ -51,6 +53,21 @@ VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 	Span.byteCount = static_cast<uint64>(Bytes.Num());
 	return Span;
 }
+}
+
+UHarkenSubsystem::UHarkenSubsystem() = default;
+
+UHarkenSubsystem::~UHarkenSubsystem() = default;
+
+UHarkenSubsystem* UHarkenSubsystem::Get(const UObject* WorldContextObject)
+{
+	if (GEngine == nullptr || WorldContextObject == nullptr)
+	{
+		return nullptr;
+	}
+	const UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
+	const UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
+	return GameInstance != nullptr ? GameInstance->GetSubsystem<UHarkenSubsystem>() : nullptr;
 }
 
 void UHarkenSubsystem::Deinitialize()
@@ -160,10 +177,10 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	Gate->bOpen.store(true, std::memory_order_seq_cst);
 	OutputComponent->Play();
 
-	UpdateCalls = 0;
-	MaxUpdateIntervalMs = 0.0f;
-	LastUpdateSeconds = FPlatformTime::Seconds();
+	bSawGameFrame = false;
+	MaxGameFrameMs = 0.0f;
 	bContentActivated = false;
+	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, &ControlLock, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
 	GActiveSession = this;
 	State = EHarkenSessionState::Running;
@@ -177,6 +194,7 @@ void UHarkenSubsystem::StopSession()
 		FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
 		TickHandle.Reset();
 	}
+	UpdateThread.Reset();
 	if (Gate.IsValid())
 	{
 		Gate->Close();
@@ -188,6 +206,7 @@ void UHarkenSubsystem::StopSession()
 	}
 	if (State == EHarkenSessionState::Running && Native != nullptr)
 	{
+		FScopeLock Lock(&ControlLock);
 		Native->Term();
 	}
 	OutputComponent = nullptr;
@@ -202,18 +221,13 @@ void UHarkenSubsystem::StopSession()
 
 bool UHarkenSubsystem::Tick(float DeltaSeconds)
 {
-	if (State != EHarkenSessionState::Running || Native == nullptr)
-	{
-		return true;
-	}
 	const double Now = FPlatformTime::Seconds();
-	if (UpdateCalls > 0)
+	if (bSawGameFrame)
 	{
-		MaxUpdateIntervalMs = FMath::Max(MaxUpdateIntervalMs, static_cast<float>((Now - LastUpdateSeconds) * 1000.0));
+		MaxGameFrameMs = FMath::Max(MaxGameFrameMs, static_cast<float>((Now - LastGameFrameSeconds) * 1000.0));
 	}
-	LastUpdateSeconds = Now;
-	++UpdateCalls;
-	Native->Update();
+	bSawGameFrame = true;
+	LastGameFrameSeconds = Now;
 	return true;
 }
 
@@ -281,6 +295,7 @@ bool UHarkenSubsystem::ActivatePackDirectoryInternal(const FString& Directory, F
 		Packs.Add(MoveTemp(Pack));
 	}
 
+	FScopeLock Lock(&ControlLock);
 	const int32 InitIndex = Packs.IndexOfByPredicate([](const FLoosePack& Pack) { return Pack.bInit; });
 	if (InitIndex == INDEX_NONE)
 	{
@@ -382,6 +397,7 @@ bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutE
 		return false;
 	}
 	VnActionFiringHandle Firing = 0;
+	FScopeLock Lock(&ControlLock);
 	const VnResult Posted = Native->PostAction(&Desc, &Firing);
 	if (Posted != VN_OK)
 	{
@@ -398,8 +414,12 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	Stats.SessionChannels = SessionChannels;
 	Stats.SessionBlockFrames = SessionBlockFrames;
 	Stats.LeadBlocks = LeadBlocks;
-	Stats.UpdateCalls = UpdateCalls;
-	Stats.MaxUpdateIntervalMs = MaxUpdateIntervalMs;
+	Stats.MaxGameFrameMs = MaxGameFrameMs;
+	if (UpdateThread.IsValid())
+	{
+		Stats.UpdateCalls = UpdateThread->UpdateCalls();
+		Stats.MaxUpdateIntervalMs = UpdateThread->MaxIntervalMs();
+	}
 	if (Gate.IsValid())
 	{
 		Stats.GeneratorSampleRate = Gate->GeneratorSampleRate.load(std::memory_order_relaxed);
@@ -419,6 +439,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		TUniquePtr<VnSnapshot> Snapshot = MakeUnique<VnSnapshot>();
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));
 		Snapshot->structSize = sizeof(VnSnapshot);
+		FScopeLock Lock(&const_cast<UHarkenSubsystem*>(this)->ControlLock);
 		if (Native->CaptureSnapshot(Snapshot.Get()) == VN_OK)
 		{
 			Stats.bSchedulingCountersAvailable = true;
