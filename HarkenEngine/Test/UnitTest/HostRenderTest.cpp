@@ -1,8 +1,19 @@
 #include "Common/ObjectIdTestSupport.h"
 #include "Common/TestUtil.h"
+#include "UnitTest/AllocationProbe.h"
+#include "harken/core/FloatMode.h"
 #include <harken/Harken.h>
 
 #include <gtest/gtest.h>
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define HARKEN_TEST_ARM64 1
+#elif defined(_M_IX86) || defined(_M_X64) || defined(__i386__) ||            \
+    defined(__x86_64__)
+#define HARKEN_TEST_X86 1
+#include <pmmintrin.h>
+#include <xmmintrin.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -189,6 +200,57 @@ TEST(HostRender, RefusedCallsWriteSilence) {
               Vn_RenderHostOutput(buffer.data(), kFrames, kChannels));
     EXPECT_TRUE(AllSilent(buffer));
 }
+
+TEST(HostRender, RenderingAllocatesNothingOnTheCallingThread) {
+    EngineSession session(HostConfig());
+    ASSERT_EQ(VN_OK, session.InitResult());
+    ASSERT_NO_FATAL_FAILURE(PlaySine());
+    std::vector<float> buffer(2048 * kChannels);
+    ASSERT_FALSE(allocation_probe::enabled);
+    ASSERT_EQ(nullptr, allocation_probe::countIf);
+    const auto before = allocation_probe::count;
+    allocation_probe::enabled = true;
+    VnResult result = VN_OK;
+    for (const std::uint32_t frames : {1u, 255u, 256u, 257u, 1024u, 2048u, 480u}) {
+        const VnResult rendered =
+            Vn_RenderHostOutput(buffer.data(), frames, kChannels);
+        if (rendered != VN_OK) {
+            result = rendered;
+        }
+    }
+    allocation_probe::enabled = false;
+    EXPECT_EQ(VN_OK, result);
+    EXPECT_EQ(before, allocation_probe::count);
+    EXPECT_FALSE(AllSilent(buffer));
+}
+
+#if defined(HARKEN_TEST_ARM64) || defined(HARKEN_TEST_X86)
+TEST(HostRender, RenderingRestoresTheCallerFloatMode) {
+    EngineSession session(HostConfig());
+    ASSERT_EQ(VN_OK, session.InitResult());
+    ASSERT_NO_FATAL_FAILURE(PlaySine());
+    std::vector<float> buffer(1024 * kChannels);
+#if defined(HARKEN_TEST_ARM64)
+    constexpr std::uint64_t kFlushToZero = std::uint64_t{1} << 24;
+    const std::uint64_t original = harken::floatmode::detail::ReadFpcr();
+    const std::uint64_t caller = original & ~kFlushToZero;
+    harken::floatmode::detail::WriteFpcr(caller);
+    const VnResult result = Vn_RenderHostOutput(buffer.data(), 1024, kChannels);
+    const std::uint64_t after = harken::floatmode::detail::ReadFpcr();
+    harken::floatmode::detail::WriteFpcr(original);
+#else
+    const unsigned int original = _mm_getcsr();
+    const unsigned int caller =
+        original & ~(_MM_FLUSH_ZERO_MASK | _MM_DENORMALS_ZERO_MASK);
+    _mm_setcsr(caller);
+    const VnResult result = Vn_RenderHostOutput(buffer.data(), 1024, kChannels);
+    const unsigned int after = _mm_getcsr();
+    _mm_setcsr(original);
+#endif
+    EXPECT_EQ(VN_OK, result);
+    EXPECT_EQ(caller, after);
+}
+#endif
 
 TEST(HostRender, LifecycleChangesWaitForTheRenderThread) {
     std::atomic<bool> stop{false};
