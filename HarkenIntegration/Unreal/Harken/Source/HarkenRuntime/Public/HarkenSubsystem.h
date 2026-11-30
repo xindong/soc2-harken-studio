@@ -6,6 +6,7 @@
 
 #include "HarkenSubsystem.generated.h"
 
+class FHarkenUpdateThread;
 class UAudioComponent;
 class UHarkenOutputSound;
 struct FHarkenNative;
@@ -41,6 +42,7 @@ struct FHarkenOutputStats
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 MaxRenderMicros = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int64 UpdateCalls = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") float MaxUpdateIntervalMs = 0.0f;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") float MaxGameFrameMs = 0.0f;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") bool bSchedulingCountersAvailable = false;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int64 DeadlineMissQuanta = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int64 LateConsumedEvents = 0;
@@ -53,7 +55,13 @@ class HARKENRUNTIME_API UHarkenSubsystem : public UGameInstanceSubsystem
 	GENERATED_BODY()
 
 public:
+	UHarkenSubsystem();
+	virtual ~UHarkenSubsystem() override;
+
 	virtual void Deinitialize() override;
+
+	UFUNCTION(BlueprintPure, Category = "Harken", meta = (WorldContext = "WorldContextObject"))
+	static UHarkenSubsystem* Get(const UObject* WorldContextObject);
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool StartSession(FString& OutError);
@@ -76,6 +84,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Harken")
 	int32 LeadBlocks = 8;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Harken")
+	float UpdateIntervalMs = 5.0f;
+
 private:
 	bool Tick(float DeltaSeconds);
 	bool StartSessionInternal(FString& OutError);
@@ -91,12 +102,14 @@ private:
 	const FHarkenNative* Native = nullptr;
 	TSharedPtr<FHarkenOutputGate, ESPMode::ThreadSafe> Gate;
 	FTSTicker::FDelegateHandle TickHandle;
+	FCriticalSection ControlLock;
+	TUniquePtr<FHarkenUpdateThread> UpdateThread;
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
 	bool bContentActivated = false;
 	int32 SessionSampleRate = 0;
 	int32 SessionChannels = 0;
 	int32 SessionBlockFrames = 0;
-	int64 UpdateCalls = 0;
-	double LastUpdateSeconds = 0.0;
-	float MaxUpdateIntervalMs = 0.0f;
+	bool bSawGameFrame = false;
+	double LastGameFrameSeconds = 0.0;
+	float MaxGameFrameMs = 0.0f;
 };
