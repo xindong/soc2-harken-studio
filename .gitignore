@@ -26,3 +26,7 @@ CLAUDE.local.md
 # ─── Codex local ───
 .agents/
 AGENTS.override.md
+
+# Unreal plugin build output
+HarkenIntegration/Unreal/**/Binaries/
+HarkenIntegration/Unreal/**/Intermediate/
