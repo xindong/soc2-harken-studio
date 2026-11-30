@@ -437,6 +437,22 @@ typedef struct VnConfig {
     uint32_t maxActionCooldownRows;         /* committed Action cooldown rows;
                                             * 0 = 256 */
     uint32_t reserved12;                    /* must be 0 */
+    /* Scheduling window (one struct-size vintage). A shorter struct omitting
+     * these reads every field as its default. The lead is how far ahead of the
+     * rendered frontier the logic thread publishes scheduled events; it must
+     * cover both the longest interval between Vn_Update calls and the largest
+     * single render request, or scheduled steps miss their deadline. Latency
+     * from a control call to its first sample grows with the lead. The horizon
+     * is rounded up to whole blocks. When any of the three is nonzero, a lead
+     * that does not fit inside the horizon or a span above the horizon is
+     * VN_INVALID_CONFIG. */
+    uint32_t scheduleLeadBlocks;            /* publication lead in blocks;
+                                             * 0 = 4 */
+    uint32_t reserved13;                    /* must be 0 */
+    uint64_t scheduleHorizonFrames;         /* scheduling window; 0 = 16384 */
+    uint64_t maxTransactionSpanFrames;      /* longest scheduled transaction,
+                                             * including transition fades;
+                                             * 0 = 8192 */
 } VnConfig;
 
 /* Create the engine and initialize configured resources. Effect pool capacities

@@ -243,6 +243,9 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
         sizeof(VnConfig::maxPackReplacementPeakBytes));
     const std::uint32_t vintage16Size = static_cast<std::uint32_t>(
         offsetof(VnConfig, reserved12) + sizeof(VnConfig::reserved12));
+    const std::uint32_t vintage17Size = static_cast<std::uint32_t>(
+        offsetof(VnConfig, maxTransactionSpanFrames) +
+        sizeof(VnConfig::maxTransactionSpanFrames));
     if (config->structSize != sizeof(VnConfig) &&
         config->structSize != vintage1Size &&
         config->structSize != vintage2Size &&
@@ -259,7 +262,8 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
         config->structSize != vintage13Size &&
         config->structSize != vintage14Size &&
         config->structSize != vintage15Size &&
-        config->structSize != vintage16Size) {
+        config->structSize != vintage16Size &&
+        config->structSize != vintage17Size) {
         return VN_INVALID_ARG;
     }
     const bool hasTransportFields = (config->structSize >= vintage2Size);
@@ -280,6 +284,7 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
     const bool hasPackBudgetFields = (config->structSize >= vintage15Size);
     const bool hasActionCooldownFields =
         (config->structSize >= vintage16Size);
+    const bool hasSchedulingFields = (config->structSize >= vintage17Size);
     if (hasActionFiringFields &&
         (config->pendingActionCapacity != 0 || config->reserved10 != 0)) {
         return VN_INVALID_ARG;
@@ -288,6 +293,9 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
         return VN_INVALID_ARG;
     }
     if (hasActionCooldownFields && config->reserved12 != 0) {
+        return VN_INVALID_ARG;
+    }
+    if (hasSchedulingFields && config->reserved13 != 0) {
         return VN_INVALID_ARG;
     }
     if (hasCompressorAndDynamicFields && config->reserved9 != 0) {
@@ -507,6 +515,14 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
                 config->maxPackReplacementPeakBytes;
         }
     }
+    if (hasSchedulingFields) {
+        if (config->scheduleLeadBlocks != 0)
+            resolved.publishLeadQuanta = config->scheduleLeadBlocks;
+        if (config->scheduleHorizonFrames != 0)
+            resolved.scheduleHorizonFrames = config->scheduleHorizonFrames;
+        if (config->maxTransactionSpanFrames != 0)
+            resolved.maxTransactionSpanFrames = config->maxTransactionSpanFrames;
+    }
     if (hasActionCooldownFields && config->maxActionCooldownRows != 0) {
         resolved.maxActionCooldownRows = config->maxActionCooldownRows;
     }
@@ -704,6 +720,15 @@ VnResult ResolveConfigForInitialDevice(const VnConfig* config,
     }
     if (resolved.scheduleHorizonFrames >
         kMaxScheduleHorizonFramesCeiling) {
+        return VN_INVALID_CONFIG;
+    }
+    if (hasSchedulingFields &&
+        (config->scheduleLeadBlocks != 0 ||
+         config->scheduleHorizonFrames != 0 ||
+         config->maxTransactionSpanFrames != 0) &&
+        (resolved.publishLeadQuanta >=
+             resolved.scheduleHorizonFrames / resolved.blockFrames ||
+         resolved.maxTransactionSpanFrames > resolved.scheduleHorizonFrames)) {
         return VN_INVALID_CONFIG;
     }
 

@@ -9919,9 +9919,49 @@
                 "type": "u32"
               },
               "size": 4
+            },
+            {
+              "alignment": 4,
+              "name": "scheduleLeadBlocks",
+              "offset": 352,
+              "shape": {
+                "kind": "scalar",
+                "type": "u32"
+              },
+              "size": 4
+            },
+            {
+              "alignment": 4,
+              "name": "reserved13",
+              "offset": 356,
+              "shape": {
+                "kind": "scalar",
+                "type": "u32"
+              },
+              "size": 4
+            },
+            {
+              "alignment": 8,
+              "name": "scheduleHorizonFrames",
+              "offset": 360,
+              "shape": {
+                "kind": "scalar",
+                "type": "u64"
+              },
+              "size": 8
+            },
+            {
+              "alignment": 8,
+              "name": "maxTransactionSpanFrames",
+              "offset": 368,
+              "shape": {
+                "kind": "scalar",
+                "type": "u64"
+              },
+              "size": 8
             }
           ],
-          "size": 352
+          "size": 376
         },
         "VnCurrentWorldLoadDesc": {
           "alignment": 8,
@@ -25476,7 +25516,8 @@
               280,
               288,
               344,
-              352
+              352,
+              376
             ],
             "boundaries": [
               {
@@ -25538,6 +25579,10 @@
               {
                 "field": "maxActionCooldownRows",
                 "size": 344
+              },
+              {
+                "field": "scheduleLeadBlocks",
+                "size": 352
               }
             ],
             "boundaryFields": [
@@ -25555,9 +25600,10 @@
               "maxBusTopologyOwners",
               "maxActionFirings",
               "maxCatalogEntries",
-              "maxActionCooldownRows"
+              "maxActionCooldownRows",
+              "scheduleLeadBlocks"
             ],
-            "currentSize": 352,
+            "currentSize": 376,
             "missingFields": "engine-defaults",
             "mode": "exact-discrete-prefix",
             "source": "explicit",
@@ -26570,7 +26616,7 @@
       }
     }
   },
-  "contractSha256": "3bc5a7094ecf96ac00a667bdf56727c6f82864a37d266eb5867ac94e2e1b79cd",
+  "contractSha256": "bdbd1c7ef4ac07b1e90ddac7088379e09d6ee853ce095e58789de7e32cd5ba84",
   "kind": "harken-contract-suite-manifest",
   "schemaVersion": 1
 }

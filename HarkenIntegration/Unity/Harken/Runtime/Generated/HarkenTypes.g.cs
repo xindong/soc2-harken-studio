@@ -1094,6 +1094,10 @@ namespace Harken
     public ulong maxPackReplacementPeakBytes;
     public uint maxActionCooldownRows;
     public uint reserved12;
+    public uint scheduleLeadBlocks;
+    public uint reserved13;
+    public ulong scheduleHorizonFrames;
+    public ulong maxTransactionSpanFrames;
     }
 
     [StructLayout(LayoutKind.Sequential)]

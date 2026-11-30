@@ -123,7 +123,8 @@ TABLE_JSON = r'''
           "maxBusTopologyOwners",
           "maxActionFirings",
           "maxCatalogEntries",
-          "maxActionCooldownRows"
+          "maxActionCooldownRows",
+          "scheduleLeadBlocks"
         ],
         "missingFields": "engine-defaults",
         "unknownSize": "reject"
@@ -1204,6 +1205,22 @@ TABLE_JSON = r'''
         [
           "reserved12",
           "u32"
+        ],
+        [
+          "scheduleLeadBlocks",
+          "u32"
+        ],
+        [
+          "reserved13",
+          "u32"
+        ],
+        [
+          "scheduleHorizonFrames",
+          "u64"
+        ],
+        [
+          "maxTransactionSpanFrames",
+          "u64"
         ]
       ]
     },
