@@ -111764,6 +111764,7 @@ VnResult Vn_Term(void) {
         // call from the same callback reports the not-initialized state —
         // and let the outer update run the teardown once the callback
         // returns.
+        harken::detail::g_engine->hostBackend.Revoke();
         harken::detail::g_engine = nullptr;
         harken::detail::g_termPending = true;
         return VN_OK;

@@ -3725,6 +3725,22 @@ TEST(CanonicalPackSetActivate, ByteSourceMemberRefusalsLeaveOwnershipWithTheCall
     ASSERT_EQ(VN_OK, Activate(good, report));
     EXPECT_EQ(1u, init.releases.load());
     EXPECT_EQ(0u, content.releases.load());
+
+    MemoryByteSource retryInit, retryContent;
+    retryInit.bytes = init.bytes;
+    retryContent.bytes = content.bytes;
+    const auto retryInitDesc = retryInit.Desc();
+    const auto retryContentDesc = retryContent.Desc();
+    std::vector<VnCanonicalPackSetMemberV2> retry = {
+        ByteSourceMember(PackId("Init"), true, &retryInitDesc),
+        ByteSourceMember(PathSet::ContentId(), false, &retryContentDesc)};
+    VnCanonicalPackSetActivationReportV1 retryReport{};
+    ASSERT_EQ(VN_OK, Activate(retry, retryReport));
+    EXPECT_EQ(report.resultSetRevision, retryReport.resultSetRevision);
+    EXPECT_EQ(1u, retryInit.releases.load());
+    EXPECT_EQ(1u, retryContent.releases.load());
+    EXPECT_EQ(1u, init.releases.load());
+    EXPECT_EQ(0u, content.releases.load());
 }
 
 TEST(CanonicalPackSetActivate, StreamedPackVoiceKeepsOriginalSourceAcrossNewRevision) {
