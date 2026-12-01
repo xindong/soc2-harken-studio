@@ -525,7 +525,7 @@ VnResult Vn_QueryHostOutputFormat(VnHostOutputFormatV1* outFormat);
  * render call may be in flight; an overlapping call returns VN_IN_USE.
  * Rendering is admitted from a successful Vn_Init or Vn_Resume until
  * Vn_Suspend or Vn_Term, both of which return only after an in-flight call
- * has left. Outside that window, and in any other device mode, the call
+ * has left; that includes a Vn_Term issued from inside a callback. Outside that window, and in any other device mode, the call
  * returns VN_NOT_INITIALIZED. A channelCount that differs from the session's
  * is VN_INVALID_ARG. Every non-VN_OK result has filled the buffer with
  * silence, except a null buffer or zero channelCount, which write nothing. */
@@ -1427,7 +1427,10 @@ typedef struct VnPackLoadDesc {
  * VnByteSourceReadAtFn rules. When the activation returns VN_OK the engine owns
  * every byte source of the call and invokes its release exactly once after the
  * last reader is gone, possibly before returning; on any other result release
- * is not invoked and the caller keeps the source. While a trace is recording,
+ * is not invoked and the caller keeps the source. A call that repeats an
+ * already active set also returns VN_OK and releases the sources it was given
+ * before returning, so every call needs sources the engine does not already
+ * own. While a trace is recording,
  * the whole artifact is read into memory as with PROVIDER. */
 #define VN_CANONICAL_PACK_SET_MEMBER_BYTE_SOURCE ((uint32_t)0x00000004u)
 #define VN_CANONICAL_PACK_SET_MEMBER_INIT ((uint32_t)2u)

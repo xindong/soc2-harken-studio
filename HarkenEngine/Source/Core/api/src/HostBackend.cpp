@@ -14,6 +14,7 @@ namespace harken {
 namespace {
 
 std::atomic<bool> g_hostRenderActive{false};
+std::atomic<bool> g_hostRenderEngaged{false};
 std::atomic<HostBackend*> g_hostRenderAdmitted{nullptr};
 
 } // namespace
@@ -40,7 +41,7 @@ void HostBackend::Revoke() noexcept {
             expected, nullptr, std::memory_order_seq_cst)) {
         return;
     }
-    while (g_hostRenderActive.load(std::memory_order_seq_cst)) {
+    while (g_hostRenderEngaged.load(std::memory_order_seq_cst)) {
         std::this_thread::yield();
     }
 }
@@ -57,12 +58,14 @@ VnResult HostBackend::Render(float* interleavedOut, std::uint32_t frameCount,
         return VN_IN_USE;
     }
     VnResult result = VN_NOT_INITIALIZED;
+    g_hostRenderEngaged.store(true, std::memory_order_seq_cst);
     HostBackend* backend =
         g_hostRenderAdmitted.load(std::memory_order_seq_cst);
     if (backend != nullptr) {
         result = backend->RenderAdmitted(interleavedOut, frameCount,
                                          channelCount);
     }
+    g_hostRenderEngaged.store(false, std::memory_order_seq_cst);
     if (result != VN_OK) {
         std::memset(interleavedOut, 0, bytes);
     }

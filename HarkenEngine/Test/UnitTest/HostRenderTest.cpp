@@ -3,6 +3,7 @@
 #include "UnitTest/AllocationProbe.h"
 #include "harken/core/FloatMode.h"
 #include <harken/Harken.h>
+#include <harken/HarkenDevelopment.h>
 
 #include <gtest/gtest.h>
 
@@ -251,6 +252,59 @@ TEST(HostRender, RenderingRestoresTheCallerFloatMode) {
     EXPECT_EQ(caller, after);
 }
 #endif
+
+TEST(HostRender, PreviewPumpLeavesTheSampleClockToTheHost) {
+    EngineSession session(HostConfig());
+    ASSERT_EQ(VN_OK, session.InitResult());
+    ASSERT_NO_FATAL_FAILURE(PlaySine());
+    VnPreview_PumpNullMixer(4);
+    EXPECT_EQ(0u, session.Engine()->mixer.BlocksRendered());
+    std::vector<float> buffer(kBlock * kChannels);
+    EXPECT_EQ(VN_OK, Vn_RenderHostOutput(buffer.data(), kBlock, kChannels));
+    EXPECT_EQ(1u, session.Engine()->mixer.BlocksRendered());
+}
+
+struct TermInCallback {
+    int calls = 0;
+    VnResult term = VN_DEVICE_ERROR;
+    VnResult renderAfterTerm = VN_OK;
+    bool silentAfterTerm = false;
+};
+
+void TermFromNotification(const VnNotification*, void* userData) {
+    auto* state = static_cast<TermInCallback*>(userData);
+    if (state->calls++ != 0) {
+        return;
+    }
+    state->term = Vn_Term();
+    std::vector<float> buffer(kBlock * kChannels, 9.0f);
+    state->renderAfterTerm =
+        Vn_RenderHostOutput(buffer.data(), kBlock, kChannels);
+    state->silentAfterTerm = AllSilent(buffer);
+}
+
+TEST(HostRender, TermInsideACallbackRevokesRenderingBeforeItReturns) {
+    TermInCallback state;
+    VnConfig config = HostConfig();
+    config.onNotification = &TermFromNotification;
+    config.notificationUserData = &state;
+    ASSERT_EQ(VN_OK, Vn_Init(&config));
+    const std::vector<float> click = harkentest::MakeDC(64, 0.5f);
+    const VnPCMDesc pcm = MonoDesc(click, kRate);
+    ASSERT_EQ(VN_OK, Vn_RegisterPCM(harkentest::ObjectId(1), &pcm));
+    const VnPlayDesc play = MakePlayDesc(harkentest::ObjectId(1));
+    VnVoiceHandle handle = 0;
+    ASSERT_EQ(VN_OK, harkentest::PlayRaw(&play, &handle));
+    std::vector<float> buffer(kBlock * kChannels);
+    ASSERT_EQ(VN_OK, Vn_RenderHostOutput(buffer.data(), kBlock, kChannels));
+
+    EXPECT_EQ(VN_OK, Vn_Update());
+    ASSERT_EQ(1, state.calls);
+    EXPECT_EQ(VN_OK, state.term);
+    EXPECT_EQ(VN_NOT_INITIALIZED, state.renderAfterTerm);
+    EXPECT_TRUE(state.silentAfterTerm);
+    EXPECT_EQ(VN_NOT_INITIALIZED, Vn_Term());
+}
 
 TEST(HostRender, LifecycleChangesWaitForTheRenderThread) {
     std::atomic<bool> stop{false};
