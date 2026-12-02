@@ -1306,7 +1306,7 @@ bool ResolveSharedQueueFrontier(
     harken::EffectiveQueueState* resetInitial,
     harken::EffectiveQueueState* next,
     const harken::ContainerChildProgramViewV2** selected,
-    harken::QueueSequenceStepStatus* step) noexcept {
+    harken::QueueSequenceStepStatus* step, bool initializeSequenceChild = false) noexcept {
     if (initial == nullptr || resetInitial == nullptr || next == nullptr ||
         selected == nullptr || step == nullptr || program.childCount == 0 ||
         program.childCount > engine.queueSelectionChildScratch.size() ||
@@ -1325,6 +1325,13 @@ bool ResolveSharedQueueFrontier(
                        engine.queuePermutationScratch.size())) ==
                    harken::SelectionStatusV1::Ok;
     };
+    std::span<const std::uint32_t> sequenceOrder;
+    if (!randomQueue) {
+        sequenceOrder = harken::BuildSequenceQueueOrder(program, engine.queuePermutationScratch);
+        if (initial->cursor >= sequenceOrder.size() || program.initialSequenceCursor >= sequenceOrder.size())
+            return false;
+        if (initializeSequenceChild) initial->currentChildOrdinal = sequenceOrder[initial->cursor];
+    }
     if (engine.queueInputHookForTest != nullptr)
         engine.queueInputHookForTest(program, seed, *initial, engine.selectionInputContextForTest);
     if (!buildPermutation(*initial)) {
@@ -1342,9 +1349,7 @@ bool ResolveSharedQueueFrontier(
             initial->currentChildOrdinal) {
             return false;
         }
-    } else if (initial->cursor >= program.childCount ||
-               program.children[initial->cursor].stableChildOrdinal !=
-                   initial->currentChildOrdinal) {
+    } else if (sequenceOrder[initial->cursor] != initial->currentChildOrdinal) {
         return false;
     }
 
@@ -1352,11 +1357,7 @@ bool ResolveSharedQueueFrontier(
     resetInitial->cursor = randomQueue ? 0u : program.initialSequenceCursor;
     resetInitial->selectionOrdinal = 1;
     if (!randomQueue) {
-        if (resetInitial->cursor >= program.childCount) {
-            return false;
-        }
-        resetInitial->currentChildOrdinal =
-            program.children[resetInitial->cursor].stableChildOrdinal;
+        resetInitial->currentChildOrdinal = sequenceOrder[resetInitial->cursor];
     } else {
         if (!buildPermutation(*resetInitial)) {
             return false;
@@ -1368,7 +1369,8 @@ bool ResolveSharedQueueFrontier(
     if (*selected == nullptr) {
         return false;
     }
-    *step = ResolveQueueStep(engine, program, seed, *initial, next);
+    *step = randomQueue ? ResolveQueueStep(engine, program, seed, *initial, next)
+                        : harken::ResolveSequenceQueueStep(program, sequenceOrder, *initial, next);
     if (*step == harken::QueueSequenceStepStatus::Invalid) {
         return false;
     }
@@ -1461,13 +1463,13 @@ bool PrepareSharedQueueFrontierPlan(
     harken::Engine& engine, const harken::ContainerProgramViewV3& program,
     const harken::RandomQueueSeedContext& seed, bool randomQueue,
     const harken::EffectiveQueueState& initial,
-    QueueFrontierPlan* out) noexcept {
+    QueueFrontierPlan* out, bool initializeSequenceChild = false) noexcept {
     if (out == nullptr) return false;
     *out = {};
     out->initial = initial;
     return ResolveSharedQueueFrontier(
         engine, program, seed, randomQueue, &out->initial,
-        &out->resetInitial, &out->next, &out->selected, &out->status);
+        &out->resetInitial, &out->next, &out->selected, &out->status, initializeSequenceChild);
 }
 
 QueueRootPlanStatus ApplyQueueInitializationReset(const QueueRootPlanRequest& request,
@@ -1563,14 +1565,10 @@ QueueRootPlanStatus PrepareSharedQueueRootPlan(
         initial.cursor = out->randomQueue
             ? 0u : program.initialSequenceCursor;
         initial.selectionOrdinal = 1;
-        if (!out->randomQueue) {
-            initial.currentChildOrdinal =
-                program.children[initial.cursor].stableChildOrdinal;
-        }
     }
     if (!PrepareSharedQueueFrontierPlan(
             engine, program, out->randomSeed, out->randomQueue, initial,
-            &out->frontier)) {
+            &out->frontier, !out->checkpointLoaded)) {
         if (initial.version == UINT64_MAX || initial.selectionOrdinal == UINT64_MAX)
             out->failureCategory = VN_RUNTIME_FAULT_GENERATION_EXHAUSTED;
         return QueueRootPlanStatus::RuntimeRecreateRequired;
@@ -6987,7 +6985,7 @@ bool DispatchRuntimeFault(Engine& engine) {
             try {
                 engine.config.onNotification(&notification, engine.config.notificationUserData);
             } catch (...) {
-                engine.callbackFatalSticky = true;
+                engine.MarkCallbackFatal();
                 g_callbackExceptionPending = true;
             }
         }
@@ -7007,7 +7005,7 @@ bool DispatchRuntimeFault(Engine& engine) {
                 engine.config.logCallback(engine.config.logUserData, VN_LOG_ERROR,
                     VN_LOG_RUNTIME_RECREATE_REQUIRED, text);
             } catch (...) {
-                engine.callbackFatalSticky = true;
+                engine.MarkCallbackFatal();
                 g_callbackExceptionPending = true;
             }
         }
@@ -30493,7 +30491,8 @@ harken::QueueSequenceStepStatus ResolveQueueStep(
     const harken::EffectiveQueueState& current,
     harken::EffectiveQueueState* outNext) noexcept {
     if (program.mode == harken::ContainerModeV1::SequenceQueue) {
-        return harken::ResolveSequenceQueueStep(program, current, outNext);
+        const auto order = harken::BuildSequenceQueueOrder(program, engine.queuePermutationScratch);
+        return harken::ResolveSequenceQueueStep(program, order, current, outNext);
     }
     if (program.mode != harken::ContainerModeV1::RandomQueue ||
         engine.queueSelectionChildScratch.size() < program.childCount ||
@@ -113359,7 +113358,7 @@ VnResult Vn_Update(void) {
                 engine->config.onNotification(
                     &notification, engine->config.notificationUserData);
             } catch (...) {
-                engine->callbackFatalSticky = true;
+                engine->MarkCallbackFatal();
                 harken::detail::g_callbackExceptionPending = true;
             }
         }
@@ -113444,7 +113443,7 @@ VnResult Vn_Update(void) {
                 engine->config.onNotification(
                     &logicNotification, engine->config.notificationUserData);
             } catch (...) {
-                engine->callbackFatalSticky = true;
+                engine->MarkCallbackFatal();
                 harken::detail::g_callbackExceptionPending = true;
             }
         }
@@ -113772,7 +113771,7 @@ VnResult Vn_Update(void) {
                 engine->config.onNotification(
                     &logicNotification, engine->config.notificationUserData);
             } catch (...) {
-                engine->callbackFatalSticky = true;
+                engine->MarkCallbackFatal();
                 harken::detail::g_callbackExceptionPending = true;
             }
         }
@@ -113809,7 +113808,7 @@ VnResult Vn_Update(void) {
                 engine->config.logCallback(engine->config.logUserData,
                                            record.level, record.code, text);
             } catch (...) {
-                engine->callbackFatalSticky = true;
+                engine->MarkCallbackFatal();
                 harken::detail::g_callbackExceptionPending = true;
             }
         }
@@ -113856,7 +113855,7 @@ VnResult Vn_Update(void) {
                 engine->config.logCallback(engine->config.logUserData,
                                            record.level, record.code, text);
             } catch (...) {
-                engine->callbackFatalSticky = true;
+                engine->MarkCallbackFatal();
                 harken::detail::g_callbackExceptionPending = true;
             }
         }
@@ -128368,7 +128367,7 @@ struct PackByteSourceCall {
     ~PackByteSourceCall();
     PackByteSourceCall(const PackByteSourceCall&) = delete;
     PackByteSourceCall& operator=(const PackByteSourceCall&) = delete;
-    void Arm() noexcept;
+    void Arm(StreamManager& streams) noexcept;
 
     PackByteSourceCall* previous;
     std::vector<std::pair<const VnByteSourceDescV1*,
@@ -128462,8 +128461,12 @@ PackByteSourceCall::~PackByteSourceCall() {
     g_packByteSourceCall = previous;
 }
 
-void PackByteSourceCall::Arm() noexcept {
+void PackByteSourceCall::Arm(StreamManager& streams) noexcept {
     for (const auto& entry : sources) {
+        // Exactly-once Release outranks where it runs: if the manager cannot
+        // grow its list, the source is still armed and released by its last
+        // owner.
+        (void)streams.AdoptByteSource(entry.second);
         entry.second->armed.store(true, std::memory_order_release);
     }
 }
@@ -131834,7 +131837,9 @@ VnResult ActivateCanonicalPackSetImpl(
         for (std::uint32_t i = 0; i < descriptor->memberCount; ++i) {
             (void)ResolvePackByteSource(MemberToLoadDesc(descriptor->members[i]));
         }
-        byteSources.Arm();
+        // The stream manager keeps the last reference and drops it on an I/O
+        // lane, so Release does not run on this call's stack.
+        byteSources.Arm(engine.streams);
     }
     return result;
 }
