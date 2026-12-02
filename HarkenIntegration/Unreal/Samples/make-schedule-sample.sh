@@ -51,12 +51,17 @@ variable, music = results[7]['result'], results[8]['result']
 labels = variable['components']['variable']['labels']
 selection = music['components']['selection']
 table = selection['selections']
-shared = table['shared']
-shared['matchAxes'] = [variable['runtime_stable_id']]
-shared['ruleOrdinalHighWater'] = 2
-for ordinal, entry in enumerate(shared['entries']):
-    entry['conditions'] = [{'stableRuleOrdinal': ordinal, 'priority': ordinal,
-                            'cells': [{'labelId': labels[ordinal]['id']}]}]
+axis = variable['runtime_stable_id']
+table['matchAxes'] = [axis]
+match = table['match']
+match['ruleOrdinalHighWater'] = 2
+match['occurrenceOrdinalHighWater'] = 2
+match['shared']['entries'] = json.loads(json.dumps(table['sequence']['shared']['entries']))
+children = [entry['childGuid'] for entry in table['sequence']['shared']['entries']]
+match['shared']['matchRows'] = [
+    {'stableRuleOrdinal': ordinal, 'target': child,
+     'cells': {axis: {'labelId': labels[ordinal]['id']}}}
+    for ordinal, child in enumerate(children)]
 transitions = selection['transitions']
 rule = transitions['rules'][0]
 # The source fade-out must stay within 8192 frames at the mix rate.
