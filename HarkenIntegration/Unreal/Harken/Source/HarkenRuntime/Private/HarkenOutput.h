@@ -18,7 +18,12 @@ struct FHarkenOutputGate
 	std::atomic<bool> bFinished{false};
 	std::atomic<bool> bFaulted{false};
 	std::atomic<int32> FaultResult{0};
+	std::atomic<int32> FaultKind{0};
 	int32 Generation = 0;
+	int32 SessionSampleRate = 0;
+
+	static constexpr int32 FaultRender = 1;
+	static constexpr int32 FaultSampleRate = 2;
 	std::atomic<int32> InFlight{0};
 
 	std::atomic<int64> RenderCalls{0};

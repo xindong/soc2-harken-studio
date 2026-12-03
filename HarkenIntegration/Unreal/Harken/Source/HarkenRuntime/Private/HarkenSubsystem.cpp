@@ -50,6 +50,32 @@ bool ParseObjectId(const FString& Text, VnObjectId& OutId)
 	return true;
 }
 
+// The inspected bytes are handed to the Core as an immutable byte source, so the Core reads exactly what was
+// inspected and does no file I/O while it holds the control lock.
+struct FPackBytes
+{
+	TArray<uint8> Bytes;
+};
+
+int32 ReadPackBytes(void* UserData, uint64 Offset, void* Destination, uint32 Count, uint32* OutRead, const VnReadCancellationViewV1*)
+{
+	const FPackBytes* Pack = static_cast<const FPackBytes*>(UserData);
+	const uint64 Length = static_cast<uint64>(Pack->Bytes.Num());
+	if (Offset >= Length || Count == 0)
+	{
+		return VN_BYTE_READ_IO_ERROR;
+	}
+	const uint32 Available = static_cast<uint32>(FMath::Min<uint64>(Count, Length - Offset));
+	FMemory::Memcpy(Destination, Pack->Bytes.GetData() + Offset, Available);
+	*OutRead = Available;
+	return VN_BYTE_READ_OK;
+}
+
+void ReleasePackBytes(void* UserData)
+{
+	delete static_cast<FPackBytes*>(UserData);
+}
+
 VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 {
 	VnPackByteSpan Span{};
@@ -257,6 +283,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	Gate = MakeShared<FHarkenOutputGate, ESPMode::ThreadSafe>();
 	Gate->Native = Native;
 	Gate->Generation = Generation;
+	Gate->SessionSampleRate = SessionSampleRate;
 
 	OutputSound = NewObject<UHarkenOutputSound>(this);
 	OutputSound->Configure(SessionSampleRate, SessionChannels, Gate);
@@ -377,7 +404,8 @@ void UHarkenSubsystem::RefreshOutputGate()
 	{
 		return;
 	}
-	if (State == EHarkenSessionState::Running && ContentState == EHarkenContentState::Ready)
+	if (State == EHarkenSessionState::Running && ContentState == EHarkenContentState::Ready &&
+		!Gate->bFaulted.load(std::memory_order_acquire))
 	{
 		Gate->bOpen.store(true, std::memory_order_seq_cst);
 	}
@@ -393,10 +421,20 @@ void UHarkenSubsystem::FailSession(const FString& Reason)
 	{
 		return;
 	}
+	const bool bWasLoading = ContentState == EHarkenContentState::Loading;
+	++ActivationToken;
+	if (bWasLoading)
+	{
+		ContentState = EHarkenContentState::None;
+	}
 	LastError = Reason;
 	State = EHarkenSessionState::Failed;
 	RefreshOutputGate();
 	UE_LOG(LogHarken, Error, TEXT("Session %d failed: %s Stop the session and start a new one."), Generation, *Reason);
+	if (bWasLoading)
+	{
+		OnContentActivated.Broadcast(false, Reason);
+	}
 }
 
 bool UHarkenSubsystem::Tick(float DeltaSeconds)
@@ -413,7 +451,9 @@ bool UHarkenSubsystem::Tick(float DeltaSeconds)
 	{
 		if (Gate->bFaulted.load(std::memory_order_acquire))
 		{
-			FailSession(FString::Printf(TEXT("Vn_RenderHostOutput failed with %d."), Gate->FaultResult.load(std::memory_order_relaxed)));
+			FailSession(Gate->FaultKind.load(std::memory_order_relaxed) == FHarkenOutputGate::FaultSampleRate
+				? FString::Printf(TEXT("The audio generator sample rate %d Hz does not match the session rate %d Hz."), Gate->GeneratorSampleRate.load(std::memory_order_relaxed), SessionSampleRate)
+				: FString::Printf(TEXT("Vn_RenderHostOutput failed with %d."), Gate->FaultResult.load(std::memory_order_relaxed)));
 		}
 		else
 		{
@@ -528,7 +568,8 @@ bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FStr
 void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory)
 {
 	FString Error = PrepareError;
-	const bool bSucceeded = State == EHarkenSessionState::Running && bPrepared && ActivateLoosePacks(Packs, Directory, Error);
+	const bool bSessionLive = State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended;
+	const bool bSucceeded = bSessionLive && bPrepared && ActivateLoosePacks(Packs, Directory, Error);
 	if (!bSucceeded)
 	{
 		if (Error.IsEmpty())
@@ -552,6 +593,7 @@ void UHarkenSubsystem::CancelContentActivation()
 	if (ContentState == EHarkenContentState::Loading)
 	{
 		ContentState = EHarkenContentState::None;
+		OnContentActivated.Broadcast(false, TEXT("Content activation was cancelled."));
 	}
 }
 
@@ -559,15 +601,29 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 {
 	TArray<VnCanonicalPackSetMemberV2> Members;
 	TArray<VnCanonicalPackSetMemberResultV1> Results;
-	for (const FHarkenLoosePack& Pack : Packs)
+	TArray<FPackBytes*> Owned;
+	TArray<VnByteSourceDescV1> Sources;
+	Sources.Reserve(Packs.Num());
+	for (FHarkenLoosePack& Pack : Packs)
 	{
+		FPackBytes* Holder = new FPackBytes{MoveTemp(Pack.Bytes)};
+		Owned.Add(Holder);
+		VnByteSourceDescV1 Source{};
+		Source.structSize = sizeof(Source);
+		Source.byteLength = static_cast<uint64>(Holder->Bytes.Num());
+		Source.userData = Holder;
+		Source.readAt = &ReadPackBytes;
+		Source.release = &ReleasePackBytes;
+		Sources.Add(Source);
+
 		VnCanonicalPackSetMemberV2 Member{};
 		Member.structSize = sizeof(Member);
 		Member.operation = VN_PACK_MEMBER_CONTENT;
 		Member.source.structSize = sizeof(Member.source);
+		Member.source.flags = VN_CANONICAL_PACK_SET_MEMBER_BYTE_SOURCE;
 		Member.source.packStableId = Pack.StableId;
 		Member.source.packKind = Pack.bInit ? VN_CANONICAL_PACK_SET_MEMBER_INIT : VN_CANONICAL_PACK_SET_MEMBER_CONTENT;
-		Member.source.utf8Path = Pack.Utf8Path.GetData();
+		Member.source.providerUserData = &Sources.Last();
 		Members.Add(Member);
 
 		VnCanonicalPackSetMemberResultV1 Result{};
@@ -594,10 +650,15 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 	}
 	if (Activated != VN_OK)
 	{
+		for (FPackBytes* Holder : Owned)
+		{
+			delete Holder;
+		}
 		OutError = FString::Printf(TEXT("Activating %d packs from %s failed with %d."), Members.Num(), *Directory, static_cast<int32>(Activated));
 		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
+	LastError.Reset();
 	ContentDirectory = Directory;
 	ContentState = EHarkenContentState::Ready;
 	RefreshOutputGate();

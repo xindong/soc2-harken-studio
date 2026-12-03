@@ -63,7 +63,9 @@ int32 FHarkenSoundGenerator::OnGenerateAudio(float* OutAudio, int32 NumSamples)
 		{
 			Gate->FailedRenderCalls.fetch_add(1, std::memory_order_relaxed);
 			Gate->FaultResult.store(static_cast<int32>(Result), std::memory_order_relaxed);
+			Gate->FaultKind.store(FHarkenOutputGate::FaultRender, std::memory_order_relaxed);
 			Gate->bFaulted.store(true, std::memory_order_release);
+			Gate->bOpen.store(false, std::memory_order_seq_cst);
 		}
 	}
 	Gate->InFlight.fetch_sub(1, std::memory_order_seq_cst);
@@ -98,6 +100,12 @@ ISoundGeneratorPtr UHarkenOutputSound::CreateSoundGenerator(const FSoundGenerato
 		return nullptr;
 	}
 	Gate->GeneratorSampleRate.store(static_cast<int32>(InParams.SampleRate), std::memory_order_relaxed);
+	if (Gate->SessionSampleRate != 0 && static_cast<int32>(InParams.SampleRate) != Gate->SessionSampleRate)
+	{
+		Gate->FaultKind.store(FHarkenOutputGate::FaultSampleRate, std::memory_order_relaxed);
+		Gate->bFaulted.store(true, std::memory_order_release);
+		Gate->bOpen.store(false, std::memory_order_seq_cst);
+	}
 	Gate->GeneratorChannels.store(InParams.NumChannels, std::memory_order_relaxed);
 	Gate->GeneratorFramesPerCallback.store(InParams.NumFramesPerCallback, std::memory_order_relaxed);
 	return MakeShared<FHarkenSoundGenerator, ESPMode::ThreadSafe>(Gate.ToSharedRef(), NumChannels);
