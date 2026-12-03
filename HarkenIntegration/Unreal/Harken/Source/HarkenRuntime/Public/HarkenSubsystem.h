@@ -144,6 +144,9 @@ private:
 	bool PostActionInternal(const FString& ActionId, FString& OutError);
 	bool RequireRunning(FString& OutError) const;
 	void RefreshOutputGate();
+	void ApplySuspendReasons();
+	void OnApplicationBackground();
+	void OnApplicationForeground();
 	void FailSession(const FString& Reason);
 	void ReleaseOutputObjects();
 
@@ -166,6 +169,8 @@ private:
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
 	EHarkenContentState ContentState = EHarkenContentState::None;
 	bool bCoreInitialized = false;
+	bool bHostSuspended = false;
+	bool bApplicationInBackground = false;
 	int32 Generation = 0;
 	uint32 ActivationToken = 0;
 	uint32 SessionDeviceId = 0;

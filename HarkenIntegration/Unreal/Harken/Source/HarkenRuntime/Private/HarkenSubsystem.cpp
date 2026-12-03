@@ -279,6 +279,8 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	ContentState = EHarkenContentState::None;
 	ContentDirectory.Reset();
 	LastError.Reset();
+	bHostSuspended = false;
+	bApplicationInBackground = false;
 
 	Gate = MakeShared<FHarkenOutputGate, ESPMode::ThreadSafe>();
 	Gate->Native = Native;
@@ -307,8 +309,8 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	MaxGameFrameMs = 0.0f;
 	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, &ControlLock, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
-	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::SuspendSession);
-	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::ResumeSession);
+	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationBackground);
+	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationForeground);
 	GActiveSession = this;
 	State = EHarkenSessionState::Running;
 	RefreshOutputGate();
@@ -358,6 +360,8 @@ void UHarkenSubsystem::StopSession()
 	}
 	++Generation;
 	ContentState = EHarkenContentState::None;
+	bHostSuspended = false;
+	bApplicationInBackground = false;
 	State = EHarkenSessionState::Stopped;
 }
 
@@ -378,17 +382,45 @@ void UHarkenSubsystem::ReleaseOutputObjects()
 
 void UHarkenSubsystem::SuspendSession()
 {
-	if (State == EHarkenSessionState::Running)
+	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
 	{
-		State = EHarkenSessionState::Suspended;
-		RefreshOutputGate();
-		UE_LOG(LogHarken, Log, TEXT("Session %d suspended."), Generation);
+		bHostSuspended = true;
+		ApplySuspendReasons();
 	}
 }
 
 void UHarkenSubsystem::ResumeSession()
 {
-	if (State == EHarkenSessionState::Suspended)
+	bHostSuspended = false;
+	ApplySuspendReasons();
+}
+
+void UHarkenSubsystem::OnApplicationBackground()
+{
+	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
+	{
+		bApplicationInBackground = true;
+		ApplySuspendReasons();
+	}
+}
+
+void UHarkenSubsystem::OnApplicationForeground()
+{
+	bApplicationInBackground = false;
+	ApplySuspendReasons();
+}
+
+// The session runs only when neither the caller nor the application lifecycle holds it suspended.
+void UHarkenSubsystem::ApplySuspendReasons()
+{
+	const bool bShouldSuspend = bHostSuspended || bApplicationInBackground;
+	if (State == EHarkenSessionState::Running && bShouldSuspend)
+	{
+		State = EHarkenSessionState::Suspended;
+		RefreshOutputGate();
+		UE_LOG(LogHarken, Log, TEXT("Session %d suspended."), Generation);
+	}
+	else if (State == EHarkenSessionState::Suspended && !bShouldSuspend)
 	{
 		State = EHarkenSessionState::Running;
 		RefreshOutputGate();
@@ -496,7 +528,10 @@ bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& 
 	}
 	else
 	{
-		LastError = OutError;
+		if (State != EHarkenSessionState::Failed)
+		{
+			LastError = OutError;
+		}
 		UE_LOG(LogHarken, Error, TEXT("ActivatePackDirectory failed: %s"), *OutError);
 	}
 	return bSucceeded;
@@ -674,7 +709,10 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 	}
 	else
 	{
-		LastError = OutError;
+		if (State != EHarkenSessionState::Failed)
+		{
+			LastError = OutError;
+		}
 		UE_LOG(LogHarken, Error, TEXT("PostAction failed: %s"), *OutError);
 	}
 	return bSucceeded;
