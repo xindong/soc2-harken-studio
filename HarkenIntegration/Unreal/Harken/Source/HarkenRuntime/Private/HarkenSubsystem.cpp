@@ -185,6 +185,7 @@ void UHarkenSubsystem::Deinitialize()
 
 bool UHarkenSubsystem::StartSession(FString& OutError)
 {
+	const bool bWasFailed = State == EHarkenSessionState::Failed;
 	const bool bSucceeded = StartSessionInternal(OutError);
 	if (bSucceeded)
 	{
@@ -192,7 +193,10 @@ bool UHarkenSubsystem::StartSession(FString& OutError)
 	}
 	else
 	{
-		LastError = OutError;
+		if (!bWasFailed)
+		{
+			LastError = OutError;
+		}
 		UE_LOG(LogHarken, Error, TEXT("StartSession failed: %s"), *OutError);
 	}
 	return bSucceeded;
