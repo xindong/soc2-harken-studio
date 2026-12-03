@@ -62,6 +62,8 @@ int32 FHarkenSoundGenerator::OnGenerateAudio(float* OutAudio, int32 NumSamples)
 		else
 		{
 			Gate->FailedRenderCalls.fetch_add(1, std::memory_order_relaxed);
+			Gate->FaultResult.store(static_cast<int32>(Result), std::memory_order_relaxed);
+			Gate->bFaulted.store(true, std::memory_order_release);
 		}
 	}
 	Gate->InFlight.fetch_sub(1, std::memory_order_seq_cst);

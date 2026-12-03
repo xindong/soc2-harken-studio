@@ -13,6 +13,11 @@
 			"Name": "HarkenRuntime",
 			"Type": "Runtime",
 			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "HarkenEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
 		}
 	]
 }

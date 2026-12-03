@@ -18,6 +18,8 @@ struct FHarkenNative
 	VnResult (*InspectCanonicalPack)(const VnPackInspectDescV1*, VnPackInspectReportV1*) = nullptr;
 	VnResult (*ActivateCanonicalPackSet)(const VnCanonicalPackSetActivationDescV2*, VnCanonicalPackSetActivationReportV1*) = nullptr;
 	VnResult (*PostAction)(const VnPostActionDesc*, VnActionFiringHandle*) = nullptr;
+	VnResult (*SetValue)(VnVariableId, float) = nullptr;
+	VnResult (*SetValueByLabelId)(VnVariableId, VnObjectId, VnEmitterHandle) = nullptr;
 	VnResult (*CaptureSnapshot)(VnSnapshot*) = nullptr;
 
 	static const FHarkenNative* Load(FString& OutError);

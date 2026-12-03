@@ -16,6 +16,9 @@ struct FHarkenOutputGate
 
 	std::atomic<bool> bOpen{false};
 	std::atomic<bool> bFinished{false};
+	std::atomic<bool> bFaulted{false};
+	std::atomic<int32> FaultResult{0};
+	int32 Generation = 0;
 	std::atomic<int32> InFlight{0};
 
 	std::atomic<int64> RenderCalls{0};

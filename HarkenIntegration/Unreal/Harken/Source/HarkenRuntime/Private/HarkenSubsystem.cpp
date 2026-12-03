@@ -1,6 +1,9 @@
 #include "HarkenSubsystem.h"
 
+#include "Algo/Sort.h"
 #include "AudioDevice.h"
+#include "AudioDeviceManager.h"
+#include "Async/Async.h"
 #include "Components/AudioComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
@@ -12,12 +15,24 @@
 #include "HarkenNative.h"
 #include "HarkenOutput.h"
 #include "HarkenUpdateThread.h"
-#include "Misc/ScopeLock.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "Sound/SoundSubmix.h"
+
+struct FHarkenLoosePack
+{
+	FString Path;
+	TArray<uint8> Bytes;
+	TArray<ANSICHAR> Utf8Path;
+	VnObjectId RootAction{};
+	uint64 StableId = 0;
+	bool bInit = false;
+};
 
 namespace
 {
@@ -35,16 +50,6 @@ bool ParseObjectId(const FString& Text, VnObjectId& OutId)
 	return true;
 }
 
-struct FLoosePack
-{
-	FString Path;
-	TArray<uint8> Bytes;
-	TArray<ANSICHAR> Utf8Path;
-	VnObjectId RootAction{};
-	uint64 StableId = 0;
-	bool bInit = false;
-};
-
 VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 {
 	VnPackByteSpan Span{};
@@ -52,6 +57,82 @@ VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 	Span.bytes = Bytes.GetData();
 	Span.byteCount = static_cast<uint64>(Bytes.Num());
 	return Span;
+}
+
+bool LoadLoosePacks(const FString& Directory, TArray<FHarkenLoosePack>& OutPacks, FString& OutError)
+{
+	TArray<FString> Names;
+	IFileManager::Get().FindFiles(Names, *FPaths::Combine(Directory, TEXT("*.bytes")), true, false);
+	Names.Sort();
+
+	for (const FString& Name : Names)
+	{
+		FHarkenLoosePack Pack;
+		Pack.Path = FPaths::ConvertRelativePathToFull(FPaths::Combine(Directory, Name));
+		Pack.bInit = FPaths::GetBaseFilename(Name) == TEXT("Init");
+		if (!FFileHelper::LoadFileToArray(Pack.Bytes, *Pack.Path))
+		{
+			OutError = FString::Printf(TEXT("Cannot read %s."), *Pack.Path);
+			return false;
+		}
+		if (!Pack.bInit)
+		{
+			FString CompanionText;
+			TSharedPtr<FJsonObject> Companion;
+			FString ActionId;
+			const FString CompanionPath = FPaths::ChangeExtension(Pack.Path, TEXT("json"));
+			if (!FFileHelper::LoadFileToString(CompanionText, *CompanionPath) ||
+				!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Companion) ||
+				!Companion.IsValid() || !Companion->TryGetStringField(TEXT("guid"), ActionId) ||
+				!ParseObjectId(ActionId, Pack.RootAction))
+			{
+				OutError = FString::Printf(TEXT("Cannot read the Action identity from %s."), *CompanionPath);
+				return false;
+			}
+		}
+		const FTCHARToUTF8 Utf8(*Pack.Path);
+		Pack.Utf8Path.Append(Utf8.Get(), Utf8.Length());
+		Pack.Utf8Path.Add('\0');
+		OutPacks.Add(MoveTemp(Pack));
+	}
+
+	const int32 InitIndex = OutPacks.IndexOfByPredicate([](const FHarkenLoosePack& Pack) { return Pack.bInit; });
+	if (InitIndex == INDEX_NONE)
+	{
+		OutError = FString::Printf(TEXT("No Init.bytes in %s."), *Directory);
+		return false;
+	}
+	OutPacks.Swap(0, InitIndex);
+	return true;
+}
+
+// Inspection is legal before Vn_Init and touches no engine state, so it needs no control lock and may run on a worker.
+bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Packs, FString& OutError)
+{
+	for (FHarkenLoosePack& Pack : Packs)
+	{
+		VnPackInspectDescV1 Inspect{};
+		Inspect.structSize = sizeof(Inspect);
+		Inspect.pack = MakeSpan(Pack.Bytes);
+		if (!Pack.bInit)
+		{
+			Inspect.init = MakeSpan(Packs[0].Bytes);
+			Inspect.rootActionId = Pack.RootAction;
+		}
+		Inspect.maxInputBytes = static_cast<uint64>(Pack.Bytes.Num()) + static_cast<uint64>(Packs[0].Bytes.Num()) + 4096;
+		VnPackInspectReportV1 Report{};
+		Report.structSize = sizeof(Report);
+		const VnResult Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
+		if (Inspected != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Inspecting %s failed with %d."), *Pack.Path, static_cast<int32>(Inspected));
+			return false;
+		}
+		Pack.StableId = Report.packStableId;
+	}
+	Algo::Sort(MakeArrayView(Packs.GetData() + 1, Packs.Num() - 1),
+		[](const FHarkenLoosePack& Left, const FHarkenLoosePack& Right) { return Left.StableId < Right.StableId; });
+	return true;
 }
 }
 
@@ -81,10 +162,11 @@ bool UHarkenSubsystem::StartSession(FString& OutError)
 	const bool bSucceeded = StartSessionInternal(OutError);
 	if (bSucceeded)
 	{
-		UE_LOG(LogHarken, Log, TEXT("Session started: %d Hz, %d channels, block %d frames, lead %d blocks."), SessionSampleRate, SessionChannels, SessionBlockFrames, LeadBlocks);
+		UE_LOG(LogHarken, Log, TEXT("Session %d started: %d Hz, %d channels, block %d frames, lead %d blocks."), Generation, SessionSampleRate, SessionChannels, SessionBlockFrames, LeadBlocks);
 	}
 	else
 	{
+		LastError = OutError;
 		UE_LOG(LogHarken, Error, TEXT("StartSession failed: %s"), *OutError);
 	}
 	return bSucceeded;
@@ -97,8 +179,14 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	{
 		return true;
 	}
+	if (State == EHarkenSessionState::Suspended || State == EHarkenSessionState::Failed)
+	{
+		OutError = TEXT("Stop the Harken session before starting a new one.");
+		return false;
+	}
 	if (GActiveSession.IsValid() && GActiveSession.Get() != this)
 	{
+		State = EHarkenSessionState::Refused;
 		OutError = TEXT("Another Harken session is active in this process.");
 		return false;
 	}
@@ -143,6 +231,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 		State = EHarkenSessionState::Failed;
 		return false;
 	}
+	bCoreInitialized = true;
 
 	VnHostOutputFormatV1 Format{};
 	Format.structSize = sizeof(Format);
@@ -150,6 +239,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	if (Queried != VN_OK)
 	{
 		Native->Term();
+		bCoreInitialized = false;
 		OutError = FString::Printf(TEXT("Vn_QueryHostOutputFormat failed with %d."), static_cast<int32>(Queried));
 		State = EHarkenSessionState::Failed;
 		return false;
@@ -157,12 +247,23 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	SessionSampleRate = static_cast<int32>(Format.sampleRate);
 	SessionChannels = static_cast<int32>(Format.channelCount);
 	SessionBlockFrames = static_cast<int32>(Format.blockFrames);
+	SessionDeviceId = Device.GetDeviceID();
+
+	++Generation;
+	ContentState = EHarkenContentState::None;
+	ContentDirectory.Reset();
+	LastError.Reset();
 
 	Gate = MakeShared<FHarkenOutputGate, ESPMode::ThreadSafe>();
 	Gate->Native = Native;
+	Gate->Generation = Generation;
 
 	OutputSound = NewObject<UHarkenOutputSound>(this);
 	OutputSound->Configure(SessionSampleRate, SessionChannels, Gate);
+
+	HarkenSubmix = NewObject<USoundSubmix>(this, TEXT("HarkenSubmix"), RF_Transient);
+	Device->RegisterSoundSubmix(HarkenSubmix, true);
+	OutputSound->SoundSubmixObject = HarkenSubmix;
 
 	OutputComponent = NewObject<UAudioComponent>(this);
 	OutputComponent->bAutoDestroy = false;
@@ -173,28 +274,39 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	OutputComponent->bIgnoreForFlushing = true;
 	OutputComponent->AudioDeviceID = Device.GetDeviceID();
 	OutputComponent->SetSound(OutputSound);
-
-	Gate->bOpen.store(true, std::memory_order_seq_cst);
 	OutputComponent->Play();
 
 	bSawGameFrame = false;
 	MaxGameFrameMs = 0.0f;
-	bContentActivated = false;
 	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, &ControlLock, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
+	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::SuspendSession);
+	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::ResumeSession);
 	GActiveSession = this;
 	State = EHarkenSessionState::Running;
+	RefreshOutputGate();
 	return true;
 }
 
+// Order matters: refuse new work, revoke the output and wait for generator calls in flight, stop the
+// control thread, and only then terminate the Core.
 void UHarkenSubsystem::StopSession()
 {
+	++ActivationToken;
+	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
+	{
+		State = EHarkenSessionState::Failed;
+	}
 	if (TickHandle.IsValid())
 	{
 		FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
 		TickHandle.Reset();
 	}
-	UpdateThread.Reset();
+	FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Remove(BackgroundHandle);
+	FCoreDelegates::ApplicationHasEnteredForegroundDelegate.Remove(ForegroundHandle);
+	BackgroundHandle.Reset();
+	ForegroundHandle.Reset();
+
 	if (Gate.IsValid())
 	{
 		Gate->Close();
@@ -204,19 +316,87 @@ void UHarkenSubsystem::StopSession()
 	{
 		OutputComponent->Stop();
 	}
-	if (State == EHarkenSessionState::Running && Native != nullptr)
+	UpdateThread.Reset();
+	if (bCoreInitialized && Native != nullptr)
 	{
 		FScopeLock Lock(&ControlLock);
 		Native->Term();
 	}
-	OutputComponent = nullptr;
-	OutputSound = nullptr;
+	bCoreInitialized = false;
+	ReleaseOutputObjects();
 	Gate.Reset();
 	if (GActiveSession.Get() == this)
 	{
 		GActiveSession.Reset();
 	}
+	++Generation;
+	ContentState = EHarkenContentState::None;
 	State = EHarkenSessionState::Stopped;
+}
+
+void UHarkenSubsystem::ReleaseOutputObjects()
+{
+	if (HarkenSubmix != nullptr && GEngine != nullptr && GEngine->GetAudioDeviceManager() != nullptr)
+	{
+		FAudioDeviceHandle Device = GEngine->GetAudioDeviceManager()->GetAudioDevice(SessionDeviceId);
+		if (Device.IsValid())
+		{
+			Device->UnregisterSoundSubmix(HarkenSubmix, false);
+		}
+	}
+	OutputComponent = nullptr;
+	OutputSound = nullptr;
+	HarkenSubmix = nullptr;
+}
+
+void UHarkenSubsystem::SuspendSession()
+{
+	if (State == EHarkenSessionState::Running)
+	{
+		State = EHarkenSessionState::Suspended;
+		RefreshOutputGate();
+		UE_LOG(LogHarken, Log, TEXT("Session %d suspended."), Generation);
+	}
+}
+
+void UHarkenSubsystem::ResumeSession()
+{
+	if (State == EHarkenSessionState::Suspended)
+	{
+		State = EHarkenSessionState::Running;
+		RefreshOutputGate();
+		UE_LOG(LogHarken, Log, TEXT("Session %d resumed."), Generation);
+	}
+}
+
+// Rendering is enabled only while the session runs and content is ready; otherwise the generator writes silence
+// and the Core sample clock stays where it is.
+void UHarkenSubsystem::RefreshOutputGate()
+{
+	if (!Gate.IsValid())
+	{
+		return;
+	}
+	if (State == EHarkenSessionState::Running && ContentState == EHarkenContentState::Ready)
+	{
+		Gate->bOpen.store(true, std::memory_order_seq_cst);
+	}
+	else
+	{
+		Gate->Close();
+	}
+}
+
+void UHarkenSubsystem::FailSession(const FString& Reason)
+{
+	if (State != EHarkenSessionState::Running && State != EHarkenSessionState::Suspended)
+	{
+		return;
+	}
+	LastError = Reason;
+	State = EHarkenSessionState::Failed;
+	RefreshOutputGate();
+	UE_LOG(LogHarken, Error, TEXT("Session %d failed: %s Stop the session and start a new one."), Generation, *Reason);
 }
 
 bool UHarkenSubsystem::Tick(float DeltaSeconds)
@@ -228,7 +408,43 @@ bool UHarkenSubsystem::Tick(float DeltaSeconds)
 	}
 	bSawGameFrame = true;
 	LastGameFrameSeconds = Now;
+
+	if (Gate.IsValid() && (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended))
+	{
+		if (Gate->bFaulted.load(std::memory_order_acquire))
+		{
+			FailSession(FString::Printf(TEXT("Vn_RenderHostOutput failed with %d."), Gate->FaultResult.load(std::memory_order_relaxed)));
+		}
+		else
+		{
+			FAudioDeviceHandle Device = GEngine != nullptr && GEngine->GetAudioDeviceManager() != nullptr
+				? GEngine->GetAudioDeviceManager()->GetAudioDevice(SessionDeviceId)
+				: FAudioDeviceHandle();
+			const int32 GeneratorRate = Gate->GeneratorSampleRate.load(std::memory_order_relaxed);
+			if (!Device.IsValid())
+			{
+				FailSession(TEXT("The audio device the session was bound to is gone."));
+			}
+			else if (static_cast<int32>(Device->GetSampleRate()) != SessionSampleRate ||
+				(GeneratorRate != 0 && GeneratorRate != SessionSampleRate))
+			{
+				FailSession(FString::Printf(TEXT("The audio device sample rate changed from %d Hz."), SessionSampleRate));
+			}
+		}
+	}
 	return true;
+}
+
+bool UHarkenSubsystem::RequireRunning(FString& OutError) const
+{
+	if (State == EHarkenSessionState::Running)
+	{
+		return true;
+	}
+	OutError = State == EHarkenSessionState::Suspended ? TEXT("The Harken session is suspended.")
+		: State == EHarkenSessionState::Failed ? TEXT("The Harken session failed; stop it and start a new one.")
+		: TEXT("The Harken session is not running.");
+	return false;
 }
 
 bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& OutError)
@@ -240,6 +456,7 @@ bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& 
 	}
 	else
 	{
+		LastError = OutError;
 		UE_LOG(LogHarken, Error, TEXT("ActivatePackDirectory failed: %s"), *OutError);
 	}
 	return bSucceeded;
@@ -248,89 +465,101 @@ bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& 
 bool UHarkenSubsystem::ActivatePackDirectoryInternal(const FString& Directory, FString& OutError)
 {
 	OutError.Reset();
-	if (State != EHarkenSessionState::Running)
+	if (!RequireRunning(OutError))
 	{
-		OutError = TEXT("The Harken session is not running.");
 		return false;
 	}
-	if (bContentActivated)
+	if (ContentState == EHarkenContentState::Ready)
 	{
 		OutError = TEXT("Content is already activated for this session.");
 		return false;
 	}
-
-	TArray<FString> Names;
-	IFileManager::Get().FindFiles(Names, *FPaths::Combine(Directory, TEXT("*.bytes")), true, false);
-	Names.Sort();
-
-	TArray<FLoosePack> Packs;
-	for (const FString& Name : Names)
+	if (ContentState == EHarkenContentState::Loading)
 	{
-		FLoosePack Pack;
-		Pack.Path = FPaths::ConvertRelativePathToFull(FPaths::Combine(Directory, Name));
-		Pack.bInit = FPaths::GetBaseFilename(Name) == TEXT("Init");
-		if (!FFileHelper::LoadFileToArray(Pack.Bytes, *Pack.Path))
-		{
-			OutError = FString::Printf(TEXT("Cannot read %s."), *Pack.Path);
-			return false;
-		}
-		if (!Pack.bInit)
-		{
-			FString CompanionText;
-			TSharedPtr<FJsonObject> Companion;
-			FString ActionId;
-			const FString CompanionPath = FPaths::ChangeExtension(Pack.Path, TEXT("json"));
-			if (!FFileHelper::LoadFileToString(CompanionText, *CompanionPath) ||
-				!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Companion) ||
-				!Companion.IsValid() || !Companion->TryGetStringField(TEXT("guid"), ActionId) ||
-				!ParseObjectId(ActionId, Pack.RootAction))
-			{
-				OutError = FString::Printf(TEXT("Cannot read the Action identity from %s."), *CompanionPath);
-				return false;
-			}
-		}
-		const FTCHARToUTF8 Utf8(*Pack.Path);
-		Pack.Utf8Path.Append(Utf8.Get(), Utf8.Length());
-		Pack.Utf8Path.Add('\0');
-		Packs.Add(MoveTemp(Pack));
-	}
-
-	FScopeLock Lock(&ControlLock);
-	const int32 InitIndex = Packs.IndexOfByPredicate([](const FLoosePack& Pack) { return Pack.bInit; });
-	if (InitIndex == INDEX_NONE)
-	{
-		OutError = FString::Printf(TEXT("No Init.bytes in %s."), *Directory);
+		OutError = TEXT("Content is already being activated for this session.");
 		return false;
 	}
-	Packs.Swap(0, InitIndex);
-
-	for (FLoosePack& Pack : Packs)
+	TArray<FHarkenLoosePack> Packs;
+	if (!LoadLoosePacks(Directory, Packs, OutError) || !InspectLoosePacks(Native, Packs, OutError))
 	{
-		VnPackInspectDescV1 Inspect{};
-		Inspect.structSize = sizeof(Inspect);
-		Inspect.pack = MakeSpan(Pack.Bytes);
-		if (!Pack.bInit)
-		{
-			Inspect.init = MakeSpan(Packs[0].Bytes);
-			Inspect.rootActionId = Pack.RootAction;
-		}
-		Inspect.maxInputBytes = static_cast<uint64>(Pack.Bytes.Num()) + static_cast<uint64>(Packs[0].Bytes.Num()) + 4096;
-		VnPackInspectReportV1 Report{};
-		Report.structSize = sizeof(Report);
-		const VnResult Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
-		if (Inspected != VN_OK)
-		{
-			OutError = FString::Printf(TEXT("Inspecting %s failed with %d."), *Pack.Path, static_cast<int32>(Inspected));
-			return false;
-		}
-		Pack.StableId = Report.packStableId;
+		ContentState = EHarkenContentState::Failed;
+		return false;
 	}
-	Algo::Sort(MakeArrayView(Packs.GetData() + 1, Packs.Num() - 1),
-		[](const FLoosePack& Left, const FLoosePack& Right) { return Left.StableId < Right.StableId; });
+	return ActivateLoosePacks(Packs, Directory, OutError);
+}
 
+bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (ContentState == EHarkenContentState::Ready || ContentState == EHarkenContentState::Loading)
+	{
+		OutError = ContentState == EHarkenContentState::Ready ? TEXT("Content is already activated for this session.")
+			: TEXT("Content is already being activated for this session.");
+		return false;
+	}
+
+	ContentState = EHarkenContentState::Loading;
+	const uint32 Token = ++ActivationToken;
+	const int32 StartGeneration = Generation;
+	const FHarkenNative* LocalNative = Native;
+	TWeakObjectPtr<UHarkenSubsystem> Weak(this);
+	Async(EAsyncExecution::ThreadPool, [Weak, Directory, Token, StartGeneration, LocalNative]()
+	{
+		TArray<FHarkenLoosePack> Packs;
+		FString Error;
+		const bool bPrepared = LoadLoosePacks(Directory, Packs, Error) && InspectLoosePacks(LocalNative, Packs, Error);
+		AsyncTask(ENamedThreads::GameThread, [Weak, Directory, Token, StartGeneration, bPrepared, Packs = MoveTemp(Packs), Error]() mutable
+		{
+			UHarkenSubsystem* Self = Weak.Get();
+			if (Self == nullptr || Self->ActivationToken != Token || Self->Generation != StartGeneration)
+			{
+				return;
+			}
+			Self->FinishAsyncActivation(bPrepared, MoveTemp(Packs), Error, Directory);
+		});
+	});
+	return true;
+}
+
+void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory)
+{
+	FString Error = PrepareError;
+	const bool bSucceeded = State == EHarkenSessionState::Running && bPrepared && ActivateLoosePacks(Packs, Directory, Error);
+	if (!bSucceeded)
+	{
+		if (Error.IsEmpty())
+		{
+			RequireRunning(Error);
+		}
+		ContentState = EHarkenContentState::Failed;
+		LastError = Error;
+		UE_LOG(LogHarken, Error, TEXT("ActivatePackDirectoryAsync failed: %s"), *Error);
+	}
+	else
+	{
+		UE_LOG(LogHarken, Log, TEXT("Activated packs from %s."), *Directory);
+	}
+	OnContentActivated.Broadcast(bSucceeded, Error);
+}
+
+void UHarkenSubsystem::CancelContentActivation()
+{
+	++ActivationToken;
+	if (ContentState == EHarkenContentState::Loading)
+	{
+		ContentState = EHarkenContentState::None;
+	}
+}
+
+bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const FString& Directory, FString& OutError)
+{
 	TArray<VnCanonicalPackSetMemberV2> Members;
 	TArray<VnCanonicalPackSetMemberResultV1> Results;
-	for (const FLoosePack& Pack : Packs)
+	for (const FHarkenLoosePack& Pack : Packs)
 	{
 		VnCanonicalPackSetMemberV2 Member{};
 		Member.structSize = sizeof(Member);
@@ -357,13 +586,21 @@ bool UHarkenSubsystem::ActivatePackDirectoryInternal(const FString& Directory, F
 	Activation.outputMembers = Results.GetData();
 	VnCanonicalPackSetActivationReportV1 Report{};
 	Report.structSize = sizeof(Report);
-	const VnResult Activated = Native->ActivateCanonicalPackSet(&Activation, &Report);
+
+	VnResult Activated;
+	{
+		FScopeLock Lock(&ControlLock);
+		Activated = Native->ActivateCanonicalPackSet(&Activation, &Report);
+	}
 	if (Activated != VN_OK)
 	{
 		OutError = FString::Printf(TEXT("Activating %d packs from %s failed with %d."), Members.Num(), *Directory, static_cast<int32>(Activated));
+		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
-	bContentActivated = true;
+	ContentDirectory = Directory;
+	ContentState = EHarkenContentState::Ready;
+	RefreshOutputGate();
 	return true;
 }
 
@@ -376,6 +613,7 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 	}
 	else
 	{
+		LastError = OutError;
 		UE_LOG(LogHarken, Error, TEXT("PostAction failed: %s"), *OutError);
 	}
 	return bSucceeded;
@@ -384,9 +622,8 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutError)
 {
 	OutError.Reset();
-	if (State != EHarkenSessionState::Running)
+	if (!RequireRunning(OutError))
 	{
-		OutError = TEXT("The Harken session is not running.");
 		return false;
 	}
 	VnPostActionDesc Desc{};
@@ -407,9 +644,66 @@ bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutE
 	return true;
 }
 
+bool UHarkenSubsystem::SetVariableValue(const FString& VariableId, float Value, FString& OutError)
+{
+	OutError.Reset();
+	VnObjectId Variable{};
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (!ParseObjectId(VariableId, Variable))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a Variable identity."), *VariableId);
+		return false;
+	}
+	FScopeLock Lock(&ControlLock);
+	const VnResult Written = Native->SetValue(Variable, Value);
+	if (Written != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetValue failed with %d."), static_cast<int32>(Written));
+		LastError = OutError;
+		UE_LOG(LogHarken, Error, TEXT("SetVariableValue failed: %s"), *OutError);
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SetVariableLabel(const FString& VariableId, const FString& LabelId, FString& OutError)
+{
+	OutError.Reset();
+	VnObjectId Variable{};
+	VnObjectId Label{};
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (!ParseObjectId(VariableId, Variable) || !ParseObjectId(LabelId, Label))
+	{
+		OutError = TEXT("The Variable or label identity is not a valid id.");
+		return false;
+	}
+	FScopeLock Lock(&ControlLock);
+	const VnResult Written = Native->SetValueByLabelId(Variable, Label, 0);
+	if (Written != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetValueByLabelId failed with %d."), static_cast<int32>(Written));
+		LastError = OutError;
+		UE_LOG(LogHarken, Error, TEXT("SetVariableLabel failed: %s"), *OutError);
+		return false;
+	}
+	return true;
+}
+
 FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 {
 	FHarkenOutputStats Stats;
+	Stats.SessionState = State;
+	Stats.ContentState = ContentState;
+	Stats.SessionGeneration = Generation;
+	Stats.AudioDeviceId = static_cast<int32>(SessionDeviceId);
+	Stats.ContentDirectory = ContentDirectory;
+	Stats.LastError = LastError;
 	Stats.SessionSampleRate = SessionSampleRate;
 	Stats.SessionChannels = SessionChannels;
 	Stats.SessionBlockFrames = SessionBlockFrames;
@@ -434,7 +728,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		Stats.LastRenderMicros = Gate->LastRenderMicros.load(std::memory_order_relaxed);
 		Stats.MaxRenderMicros = Gate->MaxRenderMicros.load(std::memory_order_relaxed);
 	}
-	if (State == EHarkenSessionState::Running && Native != nullptr && Native->CaptureSnapshot != nullptr)
+	if (bCoreInitialized && Native != nullptr && Native->CaptureSnapshot != nullptr)
 	{
 		TUniquePtr<VnSnapshot> Snapshot = MakeUnique<VnSnapshot>();
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));

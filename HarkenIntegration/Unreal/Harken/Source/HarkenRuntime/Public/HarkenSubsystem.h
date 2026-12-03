@@ -9,14 +9,27 @@
 class FHarkenUpdateThread;
 class UAudioComponent;
 class UHarkenOutputSound;
+class USoundSubmix;
 struct FHarkenNative;
 struct FHarkenOutputGate;
+struct FHarkenLoosePack;
 
 UENUM(BlueprintType)
 enum class EHarkenSessionState : uint8
 {
 	Stopped,
 	Running,
+	Suspended,
+	Failed,
+	Refused,
+};
+
+UENUM(BlueprintType)
+enum class EHarkenContentState : uint8
+{
+	None,
+	Loading,
+	Ready,
 	Failed,
 };
 
@@ -25,6 +38,12 @@ struct FHarkenOutputStats
 {
 	GENERATED_BODY()
 
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") EHarkenSessionState SessionState = EHarkenSessionState::Stopped;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") EHarkenContentState ContentState = EHarkenContentState::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionGeneration = 0;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 AudioDeviceId = 0;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentDirectory;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString LastError;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionSampleRate = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionChannels = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionBlockFrames = 0;
@@ -49,6 +68,8 @@ struct FHarkenOutputStats
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int64 NotificationDrops = 0;
 };
 
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FHarkenContentActivatedSignature, bool, bSucceeded, const FString&, Error);
+
 UCLASS()
 class HARKENRUNTIME_API UHarkenSubsystem : public UGameInstanceSubsystem
 {
@@ -69,17 +90,44 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	void StopSession();
 
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	void SuspendSession();
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	void ResumeSession();
+
 	UFUNCTION(BlueprintPure, Category = "Harken")
 	EHarkenSessionState GetSessionState() const { return State; }
+
+	UFUNCTION(BlueprintPure, Category = "Harken")
+	EHarkenContentState GetContentState() const { return ContentState; }
+
+	UFUNCTION(BlueprintPure, Category = "Harken")
+	FString GetLastError() const { return LastError; }
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool ActivatePackDirectory(const FString& Directory, FString& OutError);
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
+	bool ActivatePackDirectoryAsync(const FString& Directory, FString& OutError);
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	void CancelContentActivation();
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool PostAction(const FString& ActionId, FString& OutError);
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
+	bool SetVariableValue(const FString& VariableId, float Value, FString& OutError);
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	bool SetVariableLabel(const FString& VariableId, const FString& LabelId, FString& OutError);
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
 	FHarkenOutputStats GetOutputStats() const;
+
+	UPROPERTY(BlueprintAssignable, Category = "Harken")
+	FHarkenContentActivatedSignature OnContentActivated;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Harken")
 	int32 LeadBlocks = 8;
@@ -91,7 +139,13 @@ private:
 	bool Tick(float DeltaSeconds);
 	bool StartSessionInternal(FString& OutError);
 	bool ActivatePackDirectoryInternal(const FString& Directory, FString& OutError);
+	bool ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const FString& Directory, FString& OutError);
+	void FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory);
 	bool PostActionInternal(const FString& ActionId, FString& OutError);
+	bool RequireRunning(FString& OutError) const;
+	void RefreshOutputGate();
+	void FailSession(const FString& Reason);
+	void ReleaseOutputObjects();
 
 	UPROPERTY(Transient)
 	TObjectPtr<UHarkenOutputSound> OutputSound;
@@ -99,13 +153,24 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UAudioComponent> OutputComponent;
 
+	UPROPERTY(Transient)
+	TObjectPtr<USoundSubmix> HarkenSubmix;
+
 	const FHarkenNative* Native = nullptr;
 	TSharedPtr<FHarkenOutputGate, ESPMode::ThreadSafe> Gate;
 	FTSTicker::FDelegateHandle TickHandle;
+	FDelegateHandle BackgroundHandle;
+	FDelegateHandle ForegroundHandle;
 	FCriticalSection ControlLock;
 	TUniquePtr<FHarkenUpdateThread> UpdateThread;
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
-	bool bContentActivated = false;
+	EHarkenContentState ContentState = EHarkenContentState::None;
+	bool bCoreInitialized = false;
+	int32 Generation = 0;
+	uint32 ActivationToken = 0;
+	uint32 SessionDeviceId = 0;
+	FString LastError;
+	FString ContentDirectory;
 	int32 SessionSampleRate = 0;
 	int32 SessionChannels = 0;
 	int32 SessionBlockFrames = 0;

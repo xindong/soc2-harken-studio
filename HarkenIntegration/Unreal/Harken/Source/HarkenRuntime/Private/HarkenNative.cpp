@@ -103,6 +103,8 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 		Resolve(Handle, TEXT("Vn_InspectCanonicalPackV1"), Native.InspectCanonicalPack, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_ActivateCanonicalPackSetV2"), Native.ActivateCanonicalPackSet, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_PostAction"), Native.PostAction, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetValue"), Native.SetValue, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetValueByLabelId"), Native.SetValueByLabelId, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_CaptureSnapshot"), Native.CaptureSnapshot, false, GLoadError);
 
 	VnAbiVersionInfo Version{};
