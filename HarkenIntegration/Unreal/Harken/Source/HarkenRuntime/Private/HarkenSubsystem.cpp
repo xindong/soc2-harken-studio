@@ -20,6 +20,7 @@
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/SecureHash.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Sound/SoundSubmix.h"
@@ -31,6 +32,7 @@ struct FHarkenLoosePack
 	TArray<ANSICHAR> Utf8Path;
 	VnObjectId RootAction{};
 	uint64 StableId = 0;
+	FString Digest;
 	bool bInit = false;
 };
 
@@ -155,6 +157,11 @@ bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Pa
 			return false;
 		}
 		Pack.StableId = Report.packStableId;
+		FMD5 Md5;
+		Md5.Update(Pack.Bytes.GetData(), Pack.Bytes.Num());
+		FMD5Hash Hash;
+		Hash.Set(Md5);
+		Pack.Digest = LexToString(Hash);
 	}
 	Algo::Sort(MakeArrayView(Packs.GetData() + 1, Packs.Num() - 1),
 		[](const FHarkenLoosePack& Left, const FHarkenLoosePack& Right) { return Left.StableId < Right.StableId; });
@@ -365,6 +372,8 @@ void UHarkenSubsystem::StopSession()
 	}
 	++Generation;
 	ContentState = EHarkenContentState::None;
+	ContentDirectory.Reset();
+	ContentIdentity.Reset();
 	bHostSuspended = false;
 	bApplicationInBackground = false;
 	State = EHarkenSessionState::Stopped;
@@ -649,7 +658,7 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 	FString Identity;
 	for (const FHarkenLoosePack& Pack : Packs)
 	{
-		Identity += FString::Printf(TEXT("%s%016llx"), Identity.IsEmpty() ? TEXT("") : TEXT(","), static_cast<unsigned long long>(Pack.StableId));
+		Identity += FString::Printf(TEXT("%s%016llx:%s"), Identity.IsEmpty() ? TEXT("") : TEXT(","), static_cast<unsigned long long>(Pack.StableId), *Pack.Digest);
 	}
 	TArray<FPackBytes*> Owned;
 	TArray<VnByteSourceDescV1> Sources;
