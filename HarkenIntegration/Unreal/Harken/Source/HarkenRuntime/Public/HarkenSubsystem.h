@@ -170,6 +170,7 @@ private:
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
 	EHarkenContentState ContentState = EHarkenContentState::None;
 	bool bCoreInitialized = false;
+	bool bDeinitializing = false;
 	bool bHostSuspended = false;
 	bool bApplicationInBackground = false;
 	int32 Generation = 0;

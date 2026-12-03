@@ -186,6 +186,7 @@ UHarkenSubsystem* UHarkenSubsystem::Get(const UObject* WorldContextObject)
 
 void UHarkenSubsystem::Deinitialize()
 {
+	bDeinitializing = true;
 	StopSession();
 	Super::Deinitialize();
 }
@@ -333,6 +334,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 // control thread, and only then terminate the Core.
 void UHarkenSubsystem::StopSession()
 {
+	const bool bWasLoading = ContentState == EHarkenContentState::Loading;
 	++ActivationToken;
 	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
 	{
@@ -377,6 +379,10 @@ void UHarkenSubsystem::StopSession()
 	bHostSuspended = false;
 	bApplicationInBackground = false;
 	State = EHarkenSessionState::Stopped;
+	if (bWasLoading && !bDeinitializing)
+	{
+		OnContentActivated.Broadcast(false, TEXT("The session was stopped while the content was loading."));
+	}
 }
 
 void UHarkenSubsystem::ReleaseOutputObjects()
