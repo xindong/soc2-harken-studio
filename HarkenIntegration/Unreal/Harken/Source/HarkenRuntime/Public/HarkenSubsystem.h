@@ -43,6 +43,7 @@ struct FHarkenOutputStats
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionGeneration = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 AudioDeviceId = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentDirectory;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentIdentity;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString LastError;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionSampleRate = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionChannels = 0;
@@ -176,6 +177,7 @@ private:
 	uint32 SessionDeviceId = 0;
 	FString LastError;
 	FString ContentDirectory;
+	FString ContentIdentity;
 	int32 SessionSampleRate = 0;
 	int32 SessionChannels = 0;
 	int32 SessionBlockFrames = 0;

@@ -278,6 +278,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	++Generation;
 	ContentState = EHarkenContentState::None;
 	ContentDirectory.Reset();
+	ContentIdentity.Reset();
 	LastError.Reset();
 	bHostSuspended = false;
 	bApplicationInBackground = false;
@@ -440,6 +441,11 @@ void UHarkenSubsystem::RefreshOutputGate()
 		!Gate->bFaulted.load(std::memory_order_acquire))
 	{
 		Gate->bOpen.store(true, std::memory_order_seq_cst);
+		// The audio thread may latch a fault between the check above and the store; close again so a fault is never reopened.
+		if (Gate->bFaulted.load(std::memory_order_seq_cst))
+		{
+			Gate->bOpen.store(false, std::memory_order_seq_cst);
+		}
 	}
 	else
 	{
@@ -636,6 +642,11 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 {
 	TArray<VnCanonicalPackSetMemberV2> Members;
 	TArray<VnCanonicalPackSetMemberResultV1> Results;
+	FString Identity;
+	for (const FHarkenLoosePack& Pack : Packs)
+	{
+		Identity += FString::Printf(TEXT("%s%016llx"), Identity.IsEmpty() ? TEXT("") : TEXT(","), static_cast<unsigned long long>(Pack.StableId));
+	}
 	TArray<FPackBytes*> Owned;
 	TArray<VnByteSourceDescV1> Sources;
 	Sources.Reserve(Packs.Num());
@@ -695,6 +706,7 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 	}
 	LastError.Reset();
 	ContentDirectory = Directory;
+	ContentIdentity = Identity;
 	ContentState = EHarkenContentState::Ready;
 	RefreshOutputGate();
 	return true;
@@ -802,6 +814,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	Stats.SessionGeneration = Generation;
 	Stats.AudioDeviceId = static_cast<int32>(SessionDeviceId);
 	Stats.ContentDirectory = ContentDirectory;
+	Stats.ContentIdentity = ContentIdentity;
 	Stats.LastError = LastError;
 	Stats.SessionSampleRate = SessionSampleRate;
 	Stats.SessionChannels = SessionChannels;
