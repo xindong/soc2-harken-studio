@@ -1,5 +1,6 @@
 #include "HarkenOutput.h"
 
+#include "Audio.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "HarkenNative.h"
@@ -109,6 +110,27 @@ ISoundGeneratorPtr UHarkenOutputSound::CreateSoundGenerator(const FSoundGenerato
 	Gate->GeneratorChannels.store(InParams.NumChannels, std::memory_order_relaxed);
 	Gate->GeneratorFramesPerCallback.store(InParams.NumFramesPerCallback, std::memory_order_relaxed);
 	return MakeShared<FHarkenSoundGenerator, ESPMode::ThreadSafe>(Gate.ToSharedRef(), NumChannels);
+}
+
+void UHarkenOutputSound::Parse(FAudioDevice* AudioDevice, const UPTRINT NodeWaveInstanceHash, FActiveSound& ActiveSound,
+	const FSoundParseParameters& ParseParams, TArray<FWaveInstance*>& WaveInstances)
+{
+	const int32 FirstOwned = WaveInstances.Num();
+	Super::Parse(AudioDevice, NodeWaveInstanceHash, ActiveSound, ParseParams, WaveInstances);
+	for (int32 Index = FirstOwned; Index < WaveInstances.Num(); ++Index)
+	{
+		FWaveInstance& Instance = *WaveInstances[Index];
+		Instance.bReverb = false;
+		Instance.ReverbSendLevel = 0.0f;
+		Instance.bEnableSubmixSends = false;
+		Instance.SoundSubmixSends.Reset();
+		Instance.AttenuationSubmixSends.Reset();
+		Instance.bEnableBusSends = false;
+		for (TArray<FSoundSourceBusSendInfo>& Sends : Instance.BusSends)
+		{
+			Sends.Reset();
+		}
+	}
 }
 
 Audio::EAudioMixerStreamDataFormat::Type UHarkenOutputSound::GetGeneratedPCMDataFormat() const

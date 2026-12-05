@@ -64,6 +64,10 @@ public:
 
 	virtual ISoundGeneratorPtr CreateSoundGenerator(const FSoundGeneratorInitParams& InParams) override;
 	virtual Audio::EAudioMixerStreamDataFormat::Type GetGeneratedPCMDataFormat() const override;
+	// Keeps the Harken output on its single route: whatever the sound class, audio volumes or asset
+	// settings ask for, no reverb, submix or bus send is added beside the base submix.
+	virtual void Parse(FAudioDevice* AudioDevice, const UPTRINT NodeWaveInstanceHash, FActiveSound& ActiveSound,
+		const FSoundParseParameters& ParseParams, TArray<FWaveInstance*>& WaveInstances) override;
 
 private:
 	TSharedPtr<FHarkenOutputGate, ESPMode::ThreadSafe> Gate;
