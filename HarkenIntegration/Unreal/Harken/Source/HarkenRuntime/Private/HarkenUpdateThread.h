@@ -18,6 +18,8 @@ public:
 	virtual uint32 Run() override;
 	virtual void Stop() override;
 
+	// False when the thread could not be created; nothing would then advance the schedule.
+	bool IsRunning() const { return Thread != nullptr; }
 	int64 UpdateCalls() const { return Calls.load(std::memory_order_relaxed); }
 	float MaxIntervalMs() const { return MaxInterval.load(std::memory_order_relaxed); }
 

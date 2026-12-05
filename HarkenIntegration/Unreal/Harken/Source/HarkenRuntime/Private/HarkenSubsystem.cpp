@@ -343,6 +343,13 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	bSawGameFrame = false;
 	MaxGameFrameMs = 0.0f;
 	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
+	if (!UpdateThread->IsRunning())
+	{
+		StopSession();
+		OutError = TEXT("The Harken update thread could not be created.");
+		State = EHarkenSessionState::Failed;
+		return false;
+	}
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
 	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationBackground);
 	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationForeground);
@@ -566,6 +573,16 @@ bool UHarkenSubsystem::RequireRunning(FString& OutError) const
 	return false;
 }
 
+bool UHarkenSubsystem::RequireContent(FString& OutError) const
+{
+	if (ContentState != EHarkenContentState::Ready)
+	{
+		OutError = TEXT("No content is activated for this session.");
+		return false;
+	}
+	return true;
+}
+
 bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& OutError)
 {
 	const bool bSucceeded = ActivatePackDirectoryInternal(Directory, OutError);
@@ -787,7 +804,7 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutError)
 {
 	OutError.Reset();
-	if (!RequireRunning(OutError))
+	if (!RequireRunning(OutError) || !RequireContent(OutError))
 	{
 		return false;
 	}
@@ -813,7 +830,7 @@ bool UHarkenSubsystem::SetVariableValue(const FString& VariableId, float Value, 
 {
 	OutError.Reset();
 	VnObjectId Variable{};
-	if (!RequireRunning(OutError))
+	if (!RequireRunning(OutError) || !RequireContent(OutError))
 	{
 		return false;
 	}
@@ -839,7 +856,7 @@ bool UHarkenSubsystem::SetVariableLabel(const FString& VariableId, const FString
 	OutError.Reset();
 	VnObjectId Variable{};
 	VnObjectId Label{};
-	if (!RequireRunning(OutError))
+	if (!RequireRunning(OutError) || !RequireContent(OutError))
 	{
 		return false;
 	}
@@ -900,10 +917,11 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));
 		Snapshot->structSize = sizeof(VnSnapshot);
 		// Never queues behind an inspection, which may start at any moment: the lock is only ever tried.
-		// While no inspection is announced the other holders are brief, so the read keeps trying.
+		// While no inspection is announced the other holders are brief, so the read retries for a bounded time.
 		FCriticalSection& CoreLock = HarkenCoreLock();
 		bool bLocked = CoreLock.TryLock();
-		while (!bLocked && HarkenInspectionsInProgress().load() == 0)
+		const double RetryUntil = FPlatformTime::Seconds() + 0.002;
+		while (!bLocked && HarkenInspectionsInProgress().load() == 0 && FPlatformTime::Seconds() < RetryUntil)
 		{
 			FPlatformProcess::YieldThread();
 			bLocked = CoreLock.TryLock();

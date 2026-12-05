@@ -146,6 +146,8 @@ private:
 	void FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory);
 	bool PostActionInternal(const FString& ActionId, FString& OutError);
 	bool RequireRunning(FString& OutError) const;
+	// Refuses before taking the Core lock: nothing can be addressed until content is activated.
+	bool RequireContent(FString& OutError) const;
 	void RefreshOutputGate();
 	void ApplySuspendReasons();
 	void OnApplicationBackground();
