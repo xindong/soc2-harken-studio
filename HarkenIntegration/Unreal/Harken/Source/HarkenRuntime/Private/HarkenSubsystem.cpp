@@ -12,6 +12,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "HarkenLog.h"
+#include "HAL/PlatformProcess.h"
 #include "HarkenNative.h"
 #include "HarkenOutput.h"
 #include "HarkenUpdateThread.h"
@@ -898,17 +899,14 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		TUniquePtr<VnSnapshot> Snapshot = MakeUnique<VnSnapshot>();
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));
 		Snapshot->structSize = sizeof(VnSnapshot);
-		// While content is being inspected the lock is only tried: the counters are then left unavailable
-		// instead of stalling the game thread. Otherwise holders are brief and the read waits for them.
+		// Never queues behind an inspection, which may start at any moment: the lock is only ever tried.
+		// While no inspection is announced the other holders are brief, so the read keeps trying.
 		FCriticalSection& CoreLock = HarkenCoreLock();
-		bool bLocked = true;
-		if (HarkenInspectionsInProgress().load() > 0)
+		bool bLocked = CoreLock.TryLock();
+		while (!bLocked && HarkenInspectionsInProgress().load() == 0)
 		{
+			FPlatformProcess::YieldThread();
 			bLocked = CoreLock.TryLock();
-		}
-		else
-		{
-			CoreLock.Lock();
 		}
 		if (bLocked)
 		{
