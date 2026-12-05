@@ -4,6 +4,8 @@
 #include "CoreMinimal.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 
+#include <atomic>
+
 #include "HarkenSubsystem.generated.h"
 
 class FHarkenUpdateThread;
@@ -149,6 +151,7 @@ private:
 	void OnApplicationBackground();
 	void OnApplicationForeground();
 	void FailSession(const FString& Reason);
+	void InvalidateActivation();
 	void ReleaseOutputObjects();
 
 	UPROPERTY(Transient)
@@ -174,6 +177,8 @@ private:
 	bool bApplicationInBackground = false;
 	int32 Generation = 0;
 	uint32 ActivationToken = 0;
+	// Set once the pending background activation is abandoned, so that it stops entering the Core.
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> ActivationAbandoned;
 	uint32 SessionDeviceId = 0;
 	FString LastError;
 	FString ContentDirectory;

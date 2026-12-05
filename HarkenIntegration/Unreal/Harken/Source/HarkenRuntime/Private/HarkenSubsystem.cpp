@@ -134,8 +134,10 @@ bool LoadLoosePacks(const FString& Directory, TArray<FHarkenLoosePack>& OutPacks
 	return true;
 }
 
-// Inspection is legal before Vn_Init and touches no engine state, so it needs no control lock and may run on a worker.
-bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Packs, FString& OutError)
+// Inspection may run on a worker. It reads engine state on entry, so each Core call holds the Core lock;
+// an abandoned load is checked under that lock and no longer enters the Core, which would stall the
+// update thread of a later session.
+bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Packs, FString& OutError, const std::atomic<bool>* Abandoned = nullptr)
 {
 	for (FHarkenLoosePack& Pack : Packs)
 	{
@@ -154,6 +156,11 @@ bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Pa
 		{
 			// Held per pack so the update thread can run between packs.
 			FScopeLock Lock(&HarkenCoreLock());
+			if (Abandoned != nullptr && Abandoned->load())
+			{
+				OutError = TEXT("Content activation was cancelled.");
+				return false;
+			}
 			Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
 		}
 		if (Inspected != VN_OK)
@@ -344,7 +351,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 void UHarkenSubsystem::StopSession()
 {
 	const bool bWasLoading = ContentState == EHarkenContentState::Loading;
-	++ActivationToken;
+	InvalidateActivation();
 	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
 	{
 		State = EHarkenSessionState::Failed;
@@ -488,7 +495,7 @@ void UHarkenSubsystem::FailSession(const FString& Reason)
 		return;
 	}
 	const bool bWasLoading = ContentState == EHarkenContentState::Loading;
-	++ActivationToken;
+	InvalidateActivation();
 	if (bWasLoading)
 	{
 		ContentState = EHarkenContentState::None;
@@ -612,15 +619,18 @@ bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FStr
 	}
 
 	ContentState = EHarkenContentState::Loading;
-	const uint32 Token = ++ActivationToken;
+	InvalidateActivation();
+	const uint32 Token = ActivationToken;
+	ActivationAbandoned = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> Abandoned = ActivationAbandoned;
 	const int32 StartGeneration = Generation;
 	const FHarkenNative* LocalNative = Native;
 	TWeakObjectPtr<UHarkenSubsystem> Weak(this);
-	Async(EAsyncExecution::ThreadPool, [Weak, Directory, Token, StartGeneration, LocalNative]()
+	Async(EAsyncExecution::ThreadPool, [Weak, Directory, Token, StartGeneration, LocalNative, Abandoned]()
 	{
 		TArray<FHarkenLoosePack> Packs;
 		FString Error;
-		const bool bPrepared = LoadLoosePacks(Directory, Packs, Error) && InspectLoosePacks(LocalNative, Packs, Error);
+		const bool bPrepared = LoadLoosePacks(Directory, Packs, Error) && InspectLoosePacks(LocalNative, Packs, Error, Abandoned.Get());
 		AsyncTask(ENamedThreads::GameThread, [Weak, Directory, Token, StartGeneration, bPrepared, Packs = MoveTemp(Packs), Error]() mutable
 		{
 			UHarkenSubsystem* Self = Weak.Get();
@@ -656,9 +666,19 @@ void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoose
 	OnContentActivated.Broadcast(bSucceeded, Error);
 }
 
-void UHarkenSubsystem::CancelContentActivation()
+void UHarkenSubsystem::InvalidateActivation()
 {
 	++ActivationToken;
+	if (ActivationAbandoned.IsValid())
+	{
+		ActivationAbandoned->store(true);
+		ActivationAbandoned.Reset();
+	}
+}
+
+void UHarkenSubsystem::CancelContentActivation()
+{
+	InvalidateActivation();
 	if (ContentState == EHarkenContentState::Loading)
 	{
 		ContentState = EHarkenContentState::None;
