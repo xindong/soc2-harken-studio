@@ -1,11 +1,16 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/CriticalSection.h"
 
 THIRD_PARTY_INCLUDES_START
 #include <harken/Harken.h>
 #include <harken/HarkenDevelopment.h>
 THIRD_PARTY_INCLUDES_END
+
+// The Core API is externally synchronized: every call except RenderHostOutput holds this lock. It is
+// process-wide because a background content load can outlive the session that started it.
+FCriticalSection& HarkenCoreLock();
 
 struct FHarkenNative
 {

@@ -150,7 +150,12 @@ bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Pa
 		Inspect.maxInputBytes = static_cast<uint64>(Pack.Bytes.Num()) + static_cast<uint64>(Packs[0].Bytes.Num()) + 4096;
 		VnPackInspectReportV1 Report{};
 		Report.structSize = sizeof(Report);
-		const VnResult Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
+		VnResult Inspected;
+		{
+			// Held per pack so the update thread can run between packs.
+			FScopeLock Lock(&HarkenCoreLock());
+			Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
+		}
 		if (Inspected != VN_OK)
 		{
 			OutError = FString::Printf(TEXT("Inspecting %s failed with %d."), *Pack.Path, static_cast<int32>(Inspected));
@@ -262,25 +267,29 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	Config.mixChannelLayout = VN_CHANNEL_LAYOUT_STEREO;
 	Config.deviceChannelLayout = VN_CHANNEL_LAYOUT_STEREO;
 	Config.scheduleLeadBlocks = static_cast<uint32>(FMath::Max(LeadBlocks, 0));
-	const VnResult Initialized = Native->Init(&Config);
-	if (Initialized != VN_OK)
-	{
-		OutError = FString::Printf(TEXT("Vn_Init failed with %d."), static_cast<int32>(Initialized));
-		State = EHarkenSessionState::Failed;
-		return false;
-	}
-	bCoreInitialized = true;
-
 	VnHostOutputFormatV1 Format{};
 	Format.structSize = sizeof(Format);
-	const VnResult Queried = Native->QueryHostOutputFormat(&Format);
-	if (Queried != VN_OK)
 	{
-		Native->Term();
-		bCoreInitialized = false;
-		OutError = FString::Printf(TEXT("Vn_QueryHostOutputFormat failed with %d."), static_cast<int32>(Queried));
-		State = EHarkenSessionState::Failed;
-		return false;
+		// Covers Init through the format query: a background load of an earlier session may still be running.
+		FScopeLock Lock(&HarkenCoreLock());
+		const VnResult Initialized = Native->Init(&Config);
+		if (Initialized != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_Init failed with %d."), static_cast<int32>(Initialized));
+			State = EHarkenSessionState::Failed;
+			return false;
+		}
+		bCoreInitialized = true;
+
+		const VnResult Queried = Native->QueryHostOutputFormat(&Format);
+		if (Queried != VN_OK)
+		{
+			Native->Term();
+			bCoreInitialized = false;
+			OutError = FString::Printf(TEXT("Vn_QueryHostOutputFormat failed with %d."), static_cast<int32>(Queried));
+			State = EHarkenSessionState::Failed;
+			return false;
+		}
 	}
 	SessionSampleRate = static_cast<int32>(Format.sampleRate);
 	SessionChannels = static_cast<int32>(Format.channelCount);
@@ -320,7 +329,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 
 	bSawGameFrame = false;
 	MaxGameFrameMs = 0.0f;
-	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, &ControlLock, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
+	UpdateThread = MakeUnique<FHarkenUpdateThread>(Native, FMath::Max(UpdateIntervalMs, 1.0f) / 1000.0f);
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
 	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationBackground);
 	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationForeground);
@@ -362,7 +371,7 @@ void UHarkenSubsystem::StopSession()
 	UpdateThread.Reset();
 	if (bCoreInitialized && Native != nullptr)
 	{
-		FScopeLock Lock(&ControlLock);
+		FScopeLock Lock(&HarkenCoreLock());
 		Native->Term();
 	}
 	bCoreInitialized = false;
@@ -710,7 +719,7 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 
 	VnResult Activated;
 	{
-		FScopeLock Lock(&ControlLock);
+		FScopeLock Lock(&HarkenCoreLock());
 		Activated = Native->ActivateCanonicalPackSet(&Activation, &Report);
 	}
 	if (Activated != VN_OK)
@@ -764,7 +773,7 @@ bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutE
 		return false;
 	}
 	VnActionFiringHandle Firing = 0;
-	FScopeLock Lock(&ControlLock);
+	FScopeLock Lock(&HarkenCoreLock());
 	const VnResult Posted = Native->PostAction(&Desc, &Firing);
 	if (Posted != VN_OK)
 	{
@@ -787,7 +796,7 @@ bool UHarkenSubsystem::SetVariableValue(const FString& VariableId, float Value, 
 		OutError = FString::Printf(TEXT("'%s' is not a Variable identity."), *VariableId);
 		return false;
 	}
-	FScopeLock Lock(&ControlLock);
+	FScopeLock Lock(&HarkenCoreLock());
 	const VnResult Written = Native->SetValue(Variable, Value);
 	if (Written != VN_OK)
 	{
@@ -813,7 +822,7 @@ bool UHarkenSubsystem::SetVariableLabel(const FString& VariableId, const FString
 		OutError = TEXT("The Variable or label identity is not a valid id.");
 		return false;
 	}
-	FScopeLock Lock(&ControlLock);
+	FScopeLock Lock(&HarkenCoreLock());
 	const VnResult Written = Native->SetValueByLabelId(Variable, Label, 0);
 	if (Written != VN_OK)
 	{
@@ -864,7 +873,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		TUniquePtr<VnSnapshot> Snapshot = MakeUnique<VnSnapshot>();
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));
 		Snapshot->structSize = sizeof(VnSnapshot);
-		FScopeLock Lock(&const_cast<UHarkenSubsystem*>(this)->ControlLock);
+		FScopeLock Lock(&HarkenCoreLock());
 		if (Native->CaptureSnapshot(Snapshot.Get()) == VN_OK)
 		{
 			Stats.bSchedulingCountersAvailable = true;

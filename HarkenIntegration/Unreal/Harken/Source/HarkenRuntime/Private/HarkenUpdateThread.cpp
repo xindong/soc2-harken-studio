@@ -7,9 +7,8 @@
 #include "HarkenNative.h"
 #include "Misc/ScopeLock.h"
 
-FHarkenUpdateThread::FHarkenUpdateThread(const FHarkenNative* InNative, FCriticalSection* InControlLock, float InIntervalSeconds)
+FHarkenUpdateThread::FHarkenUpdateThread(const FHarkenNative* InNative, float InIntervalSeconds)
 	: Native(InNative)
-	, ControlLock(InControlLock)
 	, IntervalSeconds(InIntervalSeconds)
 	, Wake(FPlatformProcess::GetSynchEventFromPool(false))
 {
@@ -39,7 +38,7 @@ uint32 FHarkenUpdateThread::Run()
 	while (!bStopRequested.load(std::memory_order_seq_cst))
 	{
 		{
-			FScopeLock Lock(ControlLock);
+			FScopeLock Lock(&HarkenCoreLock());
 			const double Now = FPlatformTime::Seconds();
 			if (Calls.load(std::memory_order_relaxed) > 0)
 			{

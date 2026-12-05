@@ -165,7 +165,6 @@ private:
 	FTSTicker::FDelegateHandle TickHandle;
 	FDelegateHandle BackgroundHandle;
 	FDelegateHandle ForegroundHandle;
-	FCriticalSection ControlLock;
 	TUniquePtr<FHarkenUpdateThread> UpdateThread;
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
 	EHarkenContentState ContentState = EHarkenContentState::None;

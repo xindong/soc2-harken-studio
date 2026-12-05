@@ -125,3 +125,9 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 	GNative = Native;
 	return &GNative;
 }
+
+FCriticalSection& HarkenCoreLock()
+{
+	static FCriticalSection Lock;
+	return Lock;
+}

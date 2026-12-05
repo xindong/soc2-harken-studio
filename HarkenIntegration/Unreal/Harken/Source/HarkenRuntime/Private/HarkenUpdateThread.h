@@ -12,7 +12,7 @@ struct FHarkenNative;
 class FHarkenUpdateThread final : public FRunnable
 {
 public:
-	FHarkenUpdateThread(const FHarkenNative* InNative, FCriticalSection* InControlLock, float InIntervalSeconds);
+	FHarkenUpdateThread(const FHarkenNative* InNative, float InIntervalSeconds);
 	virtual ~FHarkenUpdateThread() override;
 
 	virtual uint32 Run() override;
@@ -23,7 +23,6 @@ public:
 
 private:
 	const FHarkenNative* Native;
-	FCriticalSection* ControlLock;
 	float IntervalSeconds;
 	FEvent* Wake;
 	FRunnableThread* Thread = nullptr;
