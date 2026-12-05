@@ -211,7 +211,8 @@ void UHarkenSubsystem::Deinitialize()
 
 bool UHarkenSubsystem::StartSession(FString& OutError)
 {
-	const bool bWasFailed = State == EHarkenSessionState::Failed;
+	// A refused call must not replace the reason a session or its content failed.
+	const bool bHeldFailure = State == EHarkenSessionState::Failed || ContentState == EHarkenContentState::Failed;
 	const bool bSucceeded = StartSessionInternal(OutError);
 	if (bSucceeded)
 	{
@@ -219,7 +220,7 @@ bool UHarkenSubsystem::StartSession(FString& OutError)
 	}
 	else
 	{
-		if (!bWasFailed)
+		if (!bHeldFailure)
 		{
 			LastError = OutError;
 		}
@@ -592,7 +593,9 @@ bool UHarkenSubsystem::ActivatePackDirectory(const FString& Directory, FString& 
 	}
 	else
 	{
-		if (State != EHarkenSessionState::Failed)
+		// Only an attempt that ran may replace a held failure reason; a running session is the one that runs it.
+		if (State == EHarkenSessionState::Running ||
+			(State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed))
 		{
 			LastError = OutError;
 		}
