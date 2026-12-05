@@ -792,7 +792,8 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 	}
 	else
 	{
-		if (State != EHarkenSessionState::Failed)
+		// The reason a session or its content failed outlives the refusals that follow it.
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
 		{
 			LastError = OutError;
 		}
