@@ -19,6 +19,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/SecureHash.h"
 #include "Serialization/JsonReader.h"
@@ -154,14 +155,18 @@ bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Pa
 		Report.structSize = sizeof(Report);
 		VnResult Inspected;
 		{
-			// Held per pack so the update thread can run between packs.
-			FScopeLock Lock(&HarkenCoreLock());
-			if (Abandoned != nullptr && Abandoned->load())
+			HarkenInspectionsInProgress().fetch_add(1);
+			ON_SCOPE_EXIT { HarkenInspectionsInProgress().fetch_sub(1); };
 			{
-				OutError = TEXT("Content activation was cancelled.");
-				return false;
+				// Held per pack so the update thread can run between packs.
+				FScopeLock Lock(&HarkenCoreLock());
+				if (Abandoned != nullptr && Abandoned->load())
+				{
+					OutError = TEXT("Content activation was cancelled.");
+					return false;
+				}
+				Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
 			}
-			Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
 		}
 		if (Inspected != VN_OK)
 		{
@@ -893,13 +898,28 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		TUniquePtr<VnSnapshot> Snapshot = MakeUnique<VnSnapshot>();
 		FMemory::Memzero(Snapshot.Get(), sizeof(VnSnapshot));
 		Snapshot->structSize = sizeof(VnSnapshot);
-		FScopeLock Lock(&HarkenCoreLock());
-		if (Native->CaptureSnapshot(Snapshot.Get()) == VN_OK)
+		// While content is being inspected the lock is only tried: the counters are then left unavailable
+		// instead of stalling the game thread. Otherwise holders are brief and the read waits for them.
+		FCriticalSection& CoreLock = HarkenCoreLock();
+		bool bLocked = true;
+		if (HarkenInspectionsInProgress().load() > 0)
 		{
-			Stats.bSchedulingCountersAvailable = true;
-			Stats.DeadlineMissQuanta = static_cast<int64>(Snapshot->deadlineMissQuanta);
-			Stats.LateConsumedEvents = static_cast<int64>(Snapshot->lateConsumedEvents);
-			Stats.NotificationDrops = static_cast<int64>(Snapshot->notificationDropCount);
+			bLocked = CoreLock.TryLock();
+		}
+		else
+		{
+			CoreLock.Lock();
+		}
+		if (bLocked)
+		{
+			ON_SCOPE_EXIT { CoreLock.Unlock(); };
+			if (Native->CaptureSnapshot(Snapshot.Get()) == VN_OK)
+			{
+				Stats.bSchedulingCountersAvailable = true;
+				Stats.DeadlineMissQuanta = static_cast<int64>(Snapshot->deadlineMissQuanta);
+				Stats.LateConsumedEvents = static_cast<int64>(Snapshot->lateConsumedEvents);
+				Stats.NotificationDrops = static_cast<int64>(Snapshot->notificationDropCount);
+			}
 		}
 	}
 	return Stats;

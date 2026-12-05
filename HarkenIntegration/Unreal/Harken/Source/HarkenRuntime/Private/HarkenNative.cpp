@@ -131,3 +131,9 @@ FCriticalSection& HarkenCoreLock()
 	static FCriticalSection Lock;
 	return Lock;
 }
+
+std::atomic<int32>& HarkenInspectionsInProgress()
+{
+	static std::atomic<int32> Count{0};
+	return Count;
+}

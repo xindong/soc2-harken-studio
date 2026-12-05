@@ -8,9 +8,15 @@ THIRD_PARTY_INCLUDES_START
 #include <harken/HarkenDevelopment.h>
 THIRD_PARTY_INCLUDES_END
 
+#include <atomic>
+
 // The Core API is externally synchronized: every call except RenderHostOutput holds this lock. It is
 // process-wide because a background content load can outlive the session that started it.
 FCriticalSection& HarkenCoreLock();
+
+// Non-zero while a content inspection holds or is about to take the Core lock, which can take hundreds
+// of milliseconds for a large pack. Diagnostics on the game thread then do not wait for the lock.
+std::atomic<int32>& HarkenInspectionsInProgress();
 
 struct FHarkenNative
 {
