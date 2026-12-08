@@ -33,6 +33,8 @@ TArray<FString> LibraryDirectories()
 {
 	const FString Platform = FPlatformProcess::GetBinariesSubdirectory();
 	TArray<FString> Directories;
+	// Packaged builds stage the native library alongside the executable via RuntimeDependencies.
+	Directories.Add(FString(FPlatformProcess::BaseDir()));
 	Directories.Add(FPaths::Combine(FPaths::ProjectDir(), TEXT("ThirdParty/Harken"), Platform));
 	if (const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("Harken")))
 	{
@@ -95,6 +97,7 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 	FHarkenNative Native;
 	const bool bResolved =
 		Resolve(Handle, TEXT("Vn_QueryAbiVersion"), Native.QueryAbiVersion, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_QueryPackFormatVersion"), Native.QueryPackFormatVersion, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_Init"), Native.Init, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_Term"), Native.Term, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_Update"), Native.Update, true, GLoadError) &&
@@ -102,6 +105,11 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 		Resolve(Handle, TEXT("Vn_RenderHostOutput"), Native.RenderHostOutput, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_InspectCanonicalPackV1"), Native.InspectCanonicalPack, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_ActivateCanonicalPackSetV2"), Native.ActivateCanonicalPackSet, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_BeginStreamSource"), Native.BeginStreamSource, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_QueryStreamSource"), Native.QueryStreamSource, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_CancelStreamSource"), Native.CancelStreamSource, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_CommitStreamSource"), Native.CommitStreamSource, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_UnregisterStreamFile"), Native.UnregisterStreamFile, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_PostAction"), Native.PostAction, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_SetValue"), Native.SetValue, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_SetValueByLabelId"), Native.SetValueByLabelId, true, GLoadError) &&
@@ -114,6 +122,22 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 		GLoadError = FString::Printf(TEXT("Harken library ABI %u.%u does not match %u.x"),
 			Version.major, Version.minor, static_cast<uint32>(VN_ABI_VERSION_MAJOR));
 	}
+
+	VnPackFormatVersionInfo PackFormat{};
+	PackFormat.structSize = sizeof(PackFormat);
+	if (bResolved && GLoadError.IsEmpty())
+	{
+		if (Native.QueryPackFormatVersion(&PackFormat) != VN_OK || PackFormat.newestReadable < PackFormat.oldestReadable)
+		{
+			GLoadError = TEXT("Harken library did not return a valid Pack format version range.");
+		}
+		else
+		{
+			Native.PackFormatOldest = PackFormat.oldestReadable;
+			Native.PackFormatNewest = PackFormat.newestReadable;
+		}
+	}
+
 	if (!GLoadError.IsEmpty())
 	{
 		FPlatformProcess::FreeDllHandle(Handle);

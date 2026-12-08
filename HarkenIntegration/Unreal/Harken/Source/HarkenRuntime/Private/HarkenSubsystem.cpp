@@ -9,15 +9,14 @@
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
-#include "HAL/FileManager.h"
-#include "HAL/PlatformTime.h"
-#include "HarkenLog.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/PlatformTime.h"
+#include "HarkenFileSource.h"
+#include "HarkenLog.h"
 #include "HarkenNative.h"
 #include "HarkenOutput.h"
 #include "HarkenUpdateThread.h"
 #include "Misc/CoreDelegates.h"
-#include "Misc/FileHelper.h"
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
@@ -27,11 +26,11 @@
 #include "Serialization/JsonSerializer.h"
 #include "Sound/SoundSubmix.h"
 
-struct FHarkenLoosePack
+struct FHarkenPreparedPack
 {
-	FString Path;
-	TArray<uint8> Bytes;
-	TArray<ANSICHAR> Utf8Path;
+	FString VirtualPath;
+	TArray<uint8> InspectBytes;
+	uint64 InspectedByteCount = 0;
 	VnObjectId RootAction{};
 	uint64 StableId = 0;
 	FString Digest;
@@ -41,6 +40,9 @@ struct FHarkenLoosePack
 namespace
 {
 TWeakObjectPtr<UHarkenSubsystem> GActiveSession;
+
+constexpr double kStreamRegisterTimeoutSeconds = 5.0;
+constexpr float kStreamPollIntervalSeconds = 0.002f;
 
 bool ParseObjectId(const FString& Text, VnObjectId& OutId)
 {
@@ -54,32 +56,6 @@ bool ParseObjectId(const FString& Text, VnObjectId& OutId)
 	return true;
 }
 
-// The inspected bytes are handed to the Core as an immutable byte source, so the Core reads exactly what was
-// inspected and does no file I/O while it holds the control lock.
-struct FPackBytes
-{
-	TArray<uint8> Bytes;
-};
-
-int32 ReadPackBytes(void* UserData, uint64 Offset, void* Destination, uint32 Count, uint32* OutRead, const VnReadCancellationViewV1*)
-{
-	const FPackBytes* Pack = static_cast<const FPackBytes*>(UserData);
-	const uint64 Length = static_cast<uint64>(Pack->Bytes.Num());
-	if (Offset >= Length || Count == 0)
-	{
-		return VN_BYTE_READ_IO_ERROR;
-	}
-	const uint32 Available = static_cast<uint32>(FMath::Min<uint64>(Count, Length - Offset));
-	FMemory::Memcpy(Destination, Pack->Bytes.GetData() + Offset, Available);
-	*OutRead = Available;
-	return VN_BYTE_READ_OK;
-}
-
-void ReleasePackBytes(void* UserData)
-{
-	delete static_cast<FPackBytes*>(UserData);
-}
-
 VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 {
 	VnPackByteSpan Span{};
@@ -89,47 +65,196 @@ VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
 	return Span;
 }
 
-bool LoadLoosePacks(const FString& Directory, TArray<FHarkenLoosePack>& OutPacks, FString& OutError)
+FString DescribePackError(const FHarkenNative* Native, VnResult Code)
 {
-	TArray<FString> Names;
-	IFileManager::Get().FindFiles(Names, *FPaths::Combine(Directory, TEXT("*.bytes")), true, false);
-	Names.Sort();
-
-	for (const FString& Name : Names)
+	if (Code == VN_PACK_INCOMPATIBLE)
 	{
-		FHarkenLoosePack Pack;
-		Pack.Path = FPaths::ConvertRelativePathToFull(FPaths::Combine(Directory, Name));
-		Pack.bInit = FPaths::GetBaseFilename(Name) == TEXT("Init");
-		if (!FFileHelper::LoadFileToArray(Pack.Bytes, *Pack.Path))
+		return FString::Printf(TEXT("incompatible pack schema (%d); runtime supports pack format %u..%u"),
+			static_cast<int32>(Code), Native->PackFormatOldest, Native->PackFormatNewest);
+	}
+	if (Code == VN_BAD_PACK)
+	{
+		return FString::Printf(TEXT("malformed or incompatible pack (%d); runtime supports pack format %u..%u"),
+			static_cast<int32>(Code), Native->PackFormatOldest, Native->PackFormatNewest);
+	}
+	return FString::Printf(TEXT("error %d"), static_cast<int32>(Code));
+}
+
+FString DescribeStreamError(VnResult Code)
+{
+	if (Code == VN_BAD_STREAM_FILE)
+	{
+		return FString::Printf(TEXT("unreadable or malformed stream media (%d)"), static_cast<int32>(Code));
+	}
+	if (Code == VN_IN_USE)
+	{
+		return FString::Printf(TEXT("stream sound identity is already registered (%d)"), static_cast<int32>(Code));
+	}
+	if (Code == VN_UNKNOWN_ID)
+	{
+		return FString::Printf(TEXT("stream sound identity is not registered (%d)"), static_cast<int32>(Code));
+	}
+	return FString::Printf(TEXT("error %d"), static_cast<int32>(Code));
+}
+
+bool ValidateCompanionMetadata(const FHarkenNative* Native, const FString& CompanionPath, bool bInit,
+	VnObjectId& OutRootAction, FString& OutError, const std::atomic<bool>* Abandoned)
+{
+	FString CompanionText;
+	if (!HarkenFileSource::ReadFileText(CompanionPath, CompanionText, OutError, Abandoned))
+	{
+		if (Abandoned == nullptr || !Abandoned->load())
 		{
-			OutError = FString::Printf(TEXT("Cannot read %s."), *Pack.Path);
+			OutError = FString::Printf(TEXT("Missing or unreadable companion JSON %s."), *CompanionPath);
+		}
+		return false;
+	}
+
+	TSharedPtr<FJsonObject> Companion;
+	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Companion) || !Companion.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Malformed companion JSON %s."), *CompanionPath);
+		return false;
+	}
+
+	double RawVersion = 0.0;
+	if (!Companion->TryGetNumberField(TEXT("packMetadataVersion"), RawVersion) ||
+		RawVersion < 0.0 || FMath::FloorToDouble(RawVersion) != RawVersion || RawVersion > static_cast<double>(MAX_uint32))
+	{
+		OutError = FString::Printf(TEXT("Companion %s is missing a valid integer packMetadataVersion."), *CompanionPath);
+		return false;
+	}
+
+	const uint32 MetadataVersion = static_cast<uint32>(RawVersion);
+	if (MetadataVersion < Native->PackFormatOldest || MetadataVersion > Native->PackFormatNewest)
+	{
+		OutError = FString::Printf(
+			TEXT("Incompatible packMetadataVersion %u in %s; runtime supports %u..%u."),
+			MetadataVersion, *CompanionPath, Native->PackFormatOldest, Native->PackFormatNewest);
+		return false;
+	}
+
+	if (!bInit)
+	{
+		FString ActionId;
+		if (!Companion->TryGetStringField(TEXT("guid"), ActionId) || !ParseObjectId(ActionId, OutRootAction))
+		{
+			OutError = FString::Printf(TEXT("Cannot read the Action identity from %s."), *CompanionPath);
 			return false;
 		}
-		if (!Pack.bInit)
+	}
+	return true;
+}
+
+bool LoadUfsPacks(const FHarkenNative* Native, const FString& Directory, TArray<FHarkenPreparedPack>& OutPacks,
+	FString& OutError, const std::atomic<bool>* Abandoned = nullptr)
+{
+	FString VirtualDirectory;
+	bool bIsContentRelative = false;
+	if (!HarkenFileSource::ResolveContentPath(Directory, VirtualDirectory, bIsContentRelative, OutError))
+	{
+		return false;
+	}
+
+	TArray<FString> FileNames;
+	if (!HarkenFileSource::ListDirectoryFiles(VirtualDirectory, FileNames, OutError))
+	{
+		return false;
+	}
+
+	TMap<FString, FString> PackFiles;
+	TMap<FString, FString> CompanionFiles;
+	TArray<FString> PackKeys;
+	TArray<FString> CompanionKeys;
+
+	for (const FString& FileName : FileNames)
+	{
+		const FString Extension = FPaths::GetExtension(FileName, false);
+		const FString BaseName = FPaths::GetBaseFilename(FileName);
+		const FString Key = BaseName.ToLower();
+		if (Extension.Equals(TEXT("bytes"), ESearchCase::IgnoreCase))
 		{
+			PackFiles.Add(Key, FileName);
+			PackKeys.Add(Key);
+		}
+		else if (Extension.Equals(TEXT("json"), ESearchCase::IgnoreCase))
+		{
+			CompanionFiles.Add(Key, FileName);
+			CompanionKeys.Add(Key);
+		}
+	}
+
+	PackKeys.Sort();
+	CompanionKeys.Sort();
+
+	// Reject orphan companion files whose corresponding .bytes pack is missing before playback.
+	for (const FString& CompanionKey : CompanionKeys)
+	{
+		if (!PackFiles.Contains(CompanionKey))
+		{
+			const FString CompanionPath = FPaths::Combine(VirtualDirectory, CompanionFiles[CompanionKey]);
 			FString CompanionText;
-			TSharedPtr<FJsonObject> Companion;
-			FString ActionId;
-			const FString CompanionPath = FPaths::ChangeExtension(Pack.Path, TEXT("json"));
-			if (!FFileHelper::LoadFileToString(CompanionText, *CompanionPath) ||
-				!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Companion) ||
-				!Companion.IsValid() || !Companion->TryGetStringField(TEXT("guid"), ActionId) ||
-				!ParseObjectId(ActionId, Pack.RootAction))
+			TSharedPtr<FJsonObject> Json;
+			if (HarkenFileSource::ReadFileText(CompanionPath, CompanionText, OutError, Abandoned) &&
+				FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Json) &&
+				Json.IsValid() && Json->HasField(TEXT("packMetadataVersion")))
 			{
-				OutError = FString::Printf(TEXT("Cannot read the Action identity from %s."), *CompanionPath);
+				const FString ExpectedPackPath = FPaths::ChangeExtension(CompanionPath, TEXT("bytes"));
+				OutError = FString::Printf(TEXT("Missing pack file %s for companion %s."), *ExpectedPackPath, *CompanionPath);
+				return false;
+			}
+			if (Abandoned != nullptr && Abandoned->load())
+			{
+				OutError = TEXT("Content activation was cancelled.");
 				return false;
 			}
 		}
-		const FTCHARToUTF8 Utf8(*Pack.Path);
-		Pack.Utf8Path.Append(Utf8.Get(), Utf8.Length());
-		Pack.Utf8Path.Add('\0');
+	}
+
+	for (const FString& PackKey : PackKeys)
+	{
+		if (Abandoned != nullptr && Abandoned->load())
+		{
+			OutError = TEXT("Content activation was cancelled.");
+			return false;
+		}
+
+		const FString& PackFileName = PackFiles[PackKey];
+		FHarkenPreparedPack Pack;
+		Pack.VirtualPath = FPaths::Combine(VirtualDirectory, PackFileName);
+		Pack.bInit = PackKey == TEXT("init");
+
+		const FString* CompanionFileName = CompanionFiles.Find(PackKey);
+		if (CompanionFileName == nullptr)
+		{
+			const FString ExpectedCompanionPath = FPaths::ChangeExtension(Pack.VirtualPath, TEXT("json"));
+			OutError = FString::Printf(TEXT("Missing companion JSON %s for pack %s."), *ExpectedCompanionPath, *Pack.VirtualPath);
+			return false;
+		}
+
+		const FString CompanionPath = FPaths::Combine(VirtualDirectory, *CompanionFileName);
+		if (!ValidateCompanionMetadata(Native, CompanionPath, Pack.bInit, Pack.RootAction, OutError, Abandoned))
+		{
+			return false;
+		}
+
+		if (!HarkenFileSource::ReadFileBytes(Pack.VirtualPath, Pack.InspectBytes, OutError, Abandoned))
+		{
+			return false;
+		}
+		if (Pack.InspectBytes.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Pack file %s is empty."), *Pack.VirtualPath);
+			return false;
+		}
+		Pack.InspectedByteCount = static_cast<uint64>(Pack.InspectBytes.Num());
 		OutPacks.Add(MoveTemp(Pack));
 	}
 
-	const int32 InitIndex = OutPacks.IndexOfByPredicate([](const FHarkenLoosePack& Pack) { return Pack.bInit; });
+	const int32 InitIndex = OutPacks.IndexOfByPredicate([](const FHarkenPreparedPack& Pack) { return Pack.bInit; });
 	if (InitIndex == INDEX_NONE)
 	{
-		OutError = FString::Printf(TEXT("No Init.bytes in %s."), *Directory);
+		OutError = FString::Printf(TEXT("No Init.bytes in %s."), *VirtualDirectory);
 		return false;
 	}
 	OutPacks.Swap(0, InitIndex);
@@ -139,19 +264,20 @@ bool LoadLoosePacks(const FString& Directory, TArray<FHarkenLoosePack>& OutPacks
 // Inspection may run on a worker. It reads engine state on entry, so each Core call holds the Core lock;
 // an abandoned load is checked under that lock and no longer enters the Core, which would stall the
 // update thread of a later session.
-bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Packs, FString& OutError, const std::atomic<bool>* Abandoned = nullptr)
+bool InspectUfsPacks(const FHarkenNative* Native, TArray<FHarkenPreparedPack>& Packs, FString& OutError,
+	const std::atomic<bool>* Abandoned = nullptr)
 {
-	for (FHarkenLoosePack& Pack : Packs)
+	for (FHarkenPreparedPack& Pack : Packs)
 	{
 		VnPackInspectDescV1 Inspect{};
 		Inspect.structSize = sizeof(Inspect);
-		Inspect.pack = MakeSpan(Pack.Bytes);
+		Inspect.pack = MakeSpan(Pack.InspectBytes);
 		if (!Pack.bInit)
 		{
-			Inspect.init = MakeSpan(Packs[0].Bytes);
+			Inspect.init = MakeSpan(Packs[0].InspectBytes);
 			Inspect.rootActionId = Pack.RootAction;
 		}
-		Inspect.maxInputBytes = static_cast<uint64>(Pack.Bytes.Num()) + static_cast<uint64>(Packs[0].Bytes.Num()) + 4096;
+		Inspect.maxInputBytes = static_cast<uint64>(Pack.InspectBytes.Num()) + static_cast<uint64>(Packs[0].InspectBytes.Num()) + 4096;
 		VnPackInspectReportV1 Report{};
 		Report.structSize = sizeof(Report);
 		VnResult Inspected;
@@ -171,18 +297,26 @@ bool InspectLoosePacks(const FHarkenNative* Native, TArray<FHarkenLoosePack>& Pa
 		}
 		if (Inspected != VN_OK)
 		{
-			OutError = FString::Printf(TEXT("Inspecting %s failed with %d."), *Pack.Path, static_cast<int32>(Inspected));
+			OutError = FString::Printf(TEXT("Inspecting %s failed: %s."),
+				*Pack.VirtualPath, *DescribePackError(Native, Inspected));
 			return false;
 		}
 		Pack.StableId = Report.packStableId;
 		FMD5 Md5;
-		Md5.Update(Pack.Bytes.GetData(), Pack.Bytes.Num());
+		Md5.Update(Pack.InspectBytes.GetData(), Pack.InspectBytes.Num());
 		FMD5Hash Hash;
 		Hash.Set(Md5);
 		Pack.Digest = LexToString(Hash);
 	}
+
+	// Release temporary inspection buffers now that Core will read Packs on demand through UFS byte sources.
+	for (FHarkenPreparedPack& Pack : Packs)
+	{
+		Pack.InspectBytes.Empty();
+	}
+
 	Algo::Sort(MakeArrayView(Packs.GetData() + 1, Packs.Num() - 1),
-		[](const FHarkenLoosePack& Left, const FHarkenLoosePack& Right) { return Left.StableId < Right.StableId; });
+		[](const FHarkenPreparedPack& Left, const FHarkenPreparedPack& Right) { return Left.StableId < Right.StableId; });
 	return true;
 }
 }
@@ -200,6 +334,21 @@ UHarkenSubsystem* UHarkenSubsystem::Get(const UObject* WorldContextObject)
 	const UWorld* World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::ReturnNull);
 	const UGameInstance* GameInstance = World != nullptr ? World->GetGameInstance() : nullptr;
 	return GameInstance != nullptr ? GameInstance->GetSubsystem<UHarkenSubsystem>() : nullptr;
+}
+
+FString UHarkenSubsystem::GetDefaultPlatformDirectoryName()
+{
+#if PLATFORM_WINDOWS
+	return TEXT("Windows");
+#elif PLATFORM_MAC
+	return TEXT("macOS");
+#elif PLATFORM_IOS
+	return TEXT("iOS");
+#elif PLATFORM_ANDROID
+	return TEXT("Android");
+#else
+	return TEXT("Linux");
+#endif
 }
 
 void UHarkenSubsystem::Deinitialize()
@@ -621,13 +770,13 @@ bool UHarkenSubsystem::ActivatePackDirectoryInternal(const FString& Directory, F
 		OutError = TEXT("Content is already being activated for this session.");
 		return false;
 	}
-	TArray<FHarkenLoosePack> Packs;
-	if (!LoadLoosePacks(Directory, Packs, OutError) || !InspectLoosePacks(Native, Packs, OutError))
+	TArray<FHarkenPreparedPack> Packs;
+	if (!LoadUfsPacks(Native, Directory, Packs, OutError) || !InspectUfsPacks(Native, Packs, OutError))
 	{
 		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
-	return ActivateLoosePacks(Packs, Directory, OutError);
+	return ActivatePreparedPacks(Packs, Directory, OutError);
 }
 
 bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FString& OutError)
@@ -654,9 +803,10 @@ bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FStr
 	TWeakObjectPtr<UHarkenSubsystem> Weak(this);
 	Async(EAsyncExecution::ThreadPool, [Weak, Directory, Token, StartGeneration, LocalNative, Abandoned]()
 	{
-		TArray<FHarkenLoosePack> Packs;
+		TArray<FHarkenPreparedPack> Packs;
 		FString Error;
-		const bool bPrepared = LoadLoosePacks(Directory, Packs, Error) && InspectLoosePacks(LocalNative, Packs, Error, Abandoned.Get());
+		const bool bPrepared = LoadUfsPacks(LocalNative, Directory, Packs, Error, Abandoned.Get()) &&
+			InspectUfsPacks(LocalNative, Packs, Error, Abandoned.Get());
 		AsyncTask(ENamedThreads::GameThread, [Weak, Directory, Token, StartGeneration, bPrepared, Packs = MoveTemp(Packs), Error]() mutable
 		{
 			UHarkenSubsystem* Self = Weak.Get();
@@ -670,11 +820,11 @@ bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FStr
 	return true;
 }
 
-void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory)
+void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenPreparedPack> Packs, FString PrepareError, FString Directory)
 {
 	FString Error = PrepareError;
 	const bool bSessionLive = State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended;
-	const bool bSucceeded = bSessionLive && bPrepared && ActivateLoosePacks(Packs, Directory, Error);
+	const bool bSucceeded = bSessionLive && bPrepared && ActivatePreparedPacks(Packs, Directory, Error);
 	if (!bSucceeded)
 	{
 		if (Error.IsEmpty())
@@ -712,29 +862,41 @@ void UHarkenSubsystem::CancelContentActivation()
 	}
 }
 
-bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const FString& Directory, FString& OutError)
+bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs, const FString& Directory, FString& OutError)
 {
 	TArray<VnCanonicalPackSetMemberV2> Members;
 	TArray<VnCanonicalPackSetMemberResultV1> Results;
 	FString Identity;
-	for (const FHarkenLoosePack& Pack : Packs)
+	for (const FHarkenPreparedPack& Pack : Packs)
 	{
 		Identity += FString::Printf(TEXT("%s%016llx:%s"), Identity.IsEmpty() ? TEXT("") : TEXT(","), static_cast<unsigned long long>(Pack.StableId), *Pack.Digest);
 	}
-	TArray<FPackBytes*> Owned;
-	TArray<VnByteSourceDescV1> Sources;
-	Sources.Reserve(Packs.Num());
-	for (FHarkenLoosePack& Pack : Packs)
+
+	TArray<TUniquePtr<FHarkenUfsByteSource>> OwnedSources;
+	TArray<VnByteSourceDescV1> SourceDescs;
+	OwnedSources.Reserve(Packs.Num());
+	SourceDescs.Reserve(Packs.Num());
+
+	for (const FHarkenPreparedPack& Pack : Packs)
 	{
-		FPackBytes* Holder = new FPackBytes{MoveTemp(Pack.Bytes)};
-		Owned.Add(Holder);
-		VnByteSourceDescV1 Source{};
-		Source.structSize = sizeof(Source);
-		Source.byteLength = static_cast<uint64>(Holder->Bytes.Num());
-		Source.userData = Holder;
-		Source.readAt = &ReadPackBytes;
-		Source.release = &ReleasePackBytes;
-		Sources.Add(Source);
+		TUniquePtr<FHarkenUfsByteSource> Source = FHarkenUfsByteSource::Open(Pack.VirtualPath, OutError);
+		if (!Source.IsValid())
+		{
+			ContentState = EHarkenContentState::Failed;
+			return false;
+		}
+		if (Source->GetByteLength() != Pack.InspectedByteCount)
+		{
+			OutError = FString::Printf(TEXT("Pack file %s changed size between inspection (%llu) and activation (%llu)."),
+				*Pack.VirtualPath,
+				static_cast<unsigned long long>(Pack.InspectedByteCount),
+				static_cast<unsigned long long>(Source->GetByteLength()));
+			ContentState = EHarkenContentState::Failed;
+			return false;
+		}
+
+		SourceDescs.Add(Source->MakeDesc());
+		OwnedSources.Add(MoveTemp(Source));
 
 		VnCanonicalPackSetMemberV2 Member{};
 		Member.structSize = sizeof(Member);
@@ -743,7 +905,7 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 		Member.source.flags = VN_CANONICAL_PACK_SET_MEMBER_BYTE_SOURCE;
 		Member.source.packStableId = Pack.StableId;
 		Member.source.packKind = Pack.bInit ? VN_CANONICAL_PACK_SET_MEMBER_INIT : VN_CANONICAL_PACK_SET_MEMBER_CONTENT;
-		Member.source.providerUserData = &Sources.Last();
+		Member.source.providerUserData = &SourceDescs.Last();
 		Members.Add(Member);
 
 		VnCanonicalPackSetMemberResultV1 Result{};
@@ -770,19 +932,176 @@ bool UHarkenSubsystem::ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const
 	}
 	if (Activated != VN_OK)
 	{
-		for (FPackBytes* Holder : Owned)
-		{
-			delete Holder;
-		}
-		OutError = FString::Printf(TEXT("Activating %d packs from %s failed with %d."), Members.Num(), *Directory, static_cast<int32>(Activated));
+		OutError = FString::Printf(TEXT("Activating %d packs from %s failed: %s."),
+			Members.Num(), *Directory, *DescribePackError(Native, Activated));
 		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
+
+	// Ownership transferred to Core on VN_OK; Core invokes ReleaseCallback after all readers drain.
+	for (TUniquePtr<FHarkenUfsByteSource>& Source : OwnedSources)
+	{
+		Source.Release();
+	}
+
 	LastError.Reset();
 	ContentDirectory = Directory;
 	ContentIdentity = Identity;
 	ContentState = EHarkenContentState::Ready;
 	RefreshOutputGate();
+	return true;
+}
+
+bool UHarkenSubsystem::RegisterStreamMedia(const FString& SoundId, const FString& FilePath, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+
+	VnSoundId ParsedSoundId{};
+	if (!ParseObjectId(SoundId, ParsedSoundId))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a valid stream Sound identity."), *SoundId);
+		return false;
+	}
+
+	FString VirtualPath;
+	bool bIsContentRelative = false;
+	if (!HarkenFileSource::ResolveContentPath(FilePath, VirtualPath, bIsContentRelative, OutError))
+	{
+		return false;
+	}
+
+	TUniquePtr<FHarkenUfsByteSource> Source = FHarkenUfsByteSource::Open(VirtualPath, OutError);
+	if (!Source.IsValid())
+	{
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+		{
+			LastError = OutError;
+		}
+		UE_LOG(LogHarken, Error, TEXT("RegisterStreamMedia failed: %s"), *OutError);
+		return false;
+	}
+
+	const VnByteSourceDescV1 Desc = Source->MakeDesc();
+	VnStreamSourceRequest Request = 0;
+	VnResult Begun = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Begun = Native->BeginStreamSource(ParsedSoundId, VN_STREAM_SOURCE_REGISTER, &Desc, &Request);
+	}
+	if (Begun != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_BeginStreamSource for %s failed: %s."),
+			*VirtualPath, *DescribeStreamError(Begun));
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+		{
+			LastError = OutError;
+		}
+		UE_LOG(LogHarken, Error, TEXT("RegisterStreamMedia failed: %s"), *OutError);
+		return false;
+	}
+
+	// Core owns the byte source lease once BeginStreamSource returns VN_OK.
+	Source.Release();
+
+	const double Deadline = FPlatformTime::Seconds() + kStreamRegisterTimeoutSeconds;
+	VnStreamSourceInfoV1 Info{};
+	Info.structSize = sizeof(Info);
+
+	while (true)
+	{
+		VnResult Queried = VN_OK;
+		{
+			FScopeLock Lock(&HarkenCoreLock());
+			Queried = Native->QueryStreamSource(Request, &Info);
+		}
+		if (Queried != VN_OK)
+		{
+			FScopeLock Lock(&HarkenCoreLock());
+			Native->CancelStreamSource(Request);
+			OutError = FString::Printf(TEXT("Vn_QueryStreamSource for %s failed with %d."),
+				*VirtualPath, static_cast<int32>(Queried));
+			break;
+		}
+		if (Info.state == VN_STREAM_SOURCE_READY)
+		{
+			VnResult Committed = VN_OK;
+			{
+				FScopeLock Lock(&HarkenCoreLock());
+				Committed = Native->CommitStreamSource(Request);
+				if (Committed != VN_OK)
+				{
+					Native->CancelStreamSource(Request);
+				}
+			}
+			if (Committed == VN_OK)
+			{
+				UE_LOG(LogHarken, Log, TEXT("Registered stream media %s for Sound %s."), *VirtualPath, *SoundId);
+				return true;
+			}
+			OutError = FString::Printf(TEXT("Vn_CommitStreamSource for %s failed: %s."),
+				*VirtualPath, *DescribeStreamError(Committed));
+			break;
+		}
+		if (Info.state == VN_STREAM_SOURCE_FAILED)
+		{
+			{
+				FScopeLock Lock(&HarkenCoreLock());
+				Native->CancelStreamSource(Request);
+			}
+			OutError = FString::Printf(TEXT("Stream media validation failed for %s: %s."),
+				*VirtualPath, *DescribeStreamError(Info.result));
+			break;
+		}
+		if (FPlatformTime::Seconds() >= Deadline)
+		{
+			{
+				FScopeLock Lock(&HarkenCoreLock());
+				Native->CancelStreamSource(Request);
+			}
+			OutError = FString::Printf(TEXT("Timed out preparing stream media %s."), *VirtualPath);
+			break;
+		}
+		FPlatformProcess::Sleep(kStreamPollIntervalSeconds);
+	}
+
+	if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+	{
+		LastError = OutError;
+	}
+	UE_LOG(LogHarken, Error, TEXT("RegisterStreamMedia failed: %s"), *OutError);
+	return false;
+}
+
+bool UHarkenSubsystem::UnregisterStreamMedia(const FString& SoundId, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+
+	VnSoundId ParsedSoundId{};
+	if (!ParseObjectId(SoundId, ParsedSoundId))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a valid stream Sound identity."), *SoundId);
+		return false;
+	}
+
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->UnregisterStreamFile(ParsedSoundId);
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_UnregisterStreamFile for %s failed: %s."),
+			*SoundId, *DescribeStreamError(Result));
+		return false;
+	}
 	return true;
 }
 
@@ -891,6 +1210,11 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	Stats.ContentDirectory = ContentDirectory;
 	Stats.ContentIdentity = ContentIdentity;
 	Stats.LastError = LastError;
+	if (Native != nullptr)
+	{
+		Stats.SupportedPackFormatMin = static_cast<int32>(Native->PackFormatOldest);
+		Stats.SupportedPackFormatMax = static_cast<int32>(Native->PackFormatNewest);
+	}
 	Stats.SessionSampleRate = SessionSampleRate;
 	Stats.SessionChannels = SessionChannels;
 	Stats.SessionBlockFrames = SessionBlockFrames;

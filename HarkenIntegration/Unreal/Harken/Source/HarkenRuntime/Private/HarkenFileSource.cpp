@@ -1,0 +1,292 @@
+#include "HarkenFileSource.h"
+
+#include "HAL/PlatformFileManager.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
+
+namespace
+{
+constexpr uint32 kUfsReadChunkBytes = 64u * 1024u;
+
+bool IsCancelled(const VnReadCancellationViewV1* Cancellation)
+{
+	return Cancellation != nullptr &&
+		Cancellation->structSize == sizeof(VnReadCancellationViewV1) &&
+		Cancellation->reserved0 == 0 &&
+		Cancellation->isCancelled != nullptr &&
+		Cancellation->isCancelled(Cancellation->context) != 0;
+}
+
+bool ContainsParentTraversal(const FString& NormalizedRelativePath)
+{
+	TArray<FString> Segments;
+	NormalizedRelativePath.ParseIntoArray(Segments, TEXT("/"), true);
+	for (const FString& Segment : Segments)
+	{
+		if (Segment == TEXT(".."))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+}
+
+FHarkenUfsByteSource::FHarkenUfsByteSource(TUniquePtr<IFileHandle> InHandle, uint64 InFileSize)
+	: FileHandle(MoveTemp(InHandle))
+	, FileSize(InFileSize)
+{
+}
+
+TUniquePtr<FHarkenUfsByteSource> FHarkenUfsByteSource::Open(const FString& VirtualPath, FString& OutError)
+{
+	OutError.Reset();
+	if (VirtualPath.IsEmpty())
+	{
+		OutError = TEXT("Cannot open an empty UFS file path.");
+		return nullptr;
+	}
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	TUniquePtr<IFileHandle> Handle(PlatformFile.OpenRead(*VirtualPath));
+	if (!Handle.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Cannot open UFS file %s."), *VirtualPath);
+		return nullptr;
+	}
+	const int64 Size = Handle->Size();
+	if (Size <= 0)
+	{
+		OutError = FString::Printf(TEXT("UFS file %s is empty or has an invalid size."), *VirtualPath);
+		return nullptr;
+	}
+	return TUniquePtr<FHarkenUfsByteSource>(new FHarkenUfsByteSource(MoveTemp(Handle), static_cast<uint64>(Size)));
+}
+
+VnByteSourceDescV1 FHarkenUfsByteSource::MakeDesc()
+{
+	VnByteSourceDescV1 Desc{};
+	Desc.structSize = sizeof(Desc);
+	Desc.flags = 0;
+	Desc.byteLength = FileSize;
+	Desc.userData = this;
+	Desc.readAt = &FHarkenUfsByteSource::ReadAtCallback;
+	Desc.release = &FHarkenUfsByteSource::ReleaseCallback;
+	return Desc;
+}
+
+int32 FHarkenUfsByteSource::ReadAtCallback(void* UserData, uint64_t Offset, void* Destination, uint32_t Count,
+	uint32_t* OutRead, const VnReadCancellationViewV1* Cancellation)
+{
+	if (OutRead == nullptr)
+	{
+		return VN_BYTE_READ_IO_ERROR;
+	}
+	*OutRead = 0;
+
+	if (IsCancelled(Cancellation))
+	{
+		return VN_BYTE_READ_CANCELLED;
+	}
+
+	FHarkenUfsByteSource* Source = static_cast<FHarkenUfsByteSource*>(UserData);
+	if (Source == nullptr || !Source->FileHandle.IsValid() || Destination == nullptr || Count == 0)
+	{
+		return VN_BYTE_READ_IO_ERROR;
+	}
+	if (Offset >= Source->FileSize)
+	{
+		return VN_BYTE_READ_IO_ERROR;
+	}
+
+	const uint64 Remaining = Source->FileSize - Offset;
+	const uint32 TargetBytes = static_cast<uint32>(FMath::Min<uint64>(Count, Remaining));
+	uint8* Dest = static_cast<uint8*>(Destination);
+	uint32 TotalRead = 0;
+
+	while (TotalRead < TargetBytes)
+	{
+		if (IsCancelled(Cancellation))
+		{
+			*OutRead = 0;
+			return VN_BYTE_READ_CANCELLED;
+		}
+		const uint32 Chunk = FMath::Min<uint32>(TargetBytes - TotalRead, kUfsReadChunkBytes);
+		const uint64 ChunkOffset = Offset + static_cast<uint64>(TotalRead);
+		if (ChunkOffset > static_cast<uint64>(MAX_int64))
+		{
+			*OutRead = 0;
+			return VN_BYTE_READ_IO_ERROR;
+		}
+		bool bReadOk = false;
+		{
+			FScopeLock Lock(&Source->ReadLock);
+			bReadOk = Source->FileHandle->ReadAt(Dest + TotalRead, static_cast<int64>(Chunk), static_cast<int64>(ChunkOffset));
+		}
+		if (!bReadOk)
+		{
+			*OutRead = 0;
+			return VN_BYTE_READ_IO_ERROR;
+		}
+		TotalRead += Chunk;
+		if (IsCancelled(Cancellation))
+		{
+			*OutRead = 0;
+			return VN_BYTE_READ_CANCELLED;
+		}
+	}
+
+	if (TotalRead == 0)
+	{
+		return VN_BYTE_READ_IO_ERROR;
+	}
+	*OutRead = TotalRead;
+	return VN_BYTE_READ_OK;
+}
+
+void FHarkenUfsByteSource::ReleaseCallback(void* UserData)
+{
+	delete static_cast<FHarkenUfsByteSource*>(UserData);
+}
+
+namespace HarkenFileSource
+{
+bool ResolveContentPath(const FString& PathOrContentRelative, FString& OutVirtualPath,
+	bool& OutIsContentRelative, FString& OutError)
+{
+	OutVirtualPath.Reset();
+	OutIsContentRelative = false;
+	OutError.Reset();
+
+	FString Candidate = PathOrContentRelative.TrimStartAndEnd();
+	if (Candidate.IsEmpty())
+	{
+		OutError = TEXT("Content path must not be empty.");
+		return false;
+	}
+
+	FPaths::NormalizeFilename(Candidate);
+
+	bool bExplicitContentPrefix = false;
+	if (Candidate.StartsWith(TEXT("/Game/"), ESearchCase::IgnoreCase))
+	{
+		Candidate.RightChopInline(6);
+		bExplicitContentPrefix = true;
+	}
+	else if (Candidate.Equals(TEXT("/Game"), ESearchCase::IgnoreCase))
+	{
+		Candidate.Reset();
+		bExplicitContentPrefix = true;
+	}
+
+	if (bExplicitContentPrefix || FPaths::IsRelative(Candidate))
+	{
+		if (Candidate.StartsWith(TEXT("/")) || ContainsParentTraversal(Candidate))
+		{
+			OutError = FString::Printf(TEXT("Content-relative path '%s' must not escape Project Content."), *PathOrContentRelative);
+			return false;
+		}
+		OutVirtualPath = Candidate.IsEmpty()
+			? FPaths::ProjectContentDir()
+			: FPaths::Combine(FPaths::ProjectContentDir(), Candidate);
+		FPaths::NormalizeFilename(OutVirtualPath);
+		OutIsContentRelative = true;
+		return true;
+	}
+
+	OutVirtualPath = Candidate;
+	OutIsContentRelative = false;
+	return true;
+}
+
+bool ListDirectoryFiles(const FString& VirtualDirectory, TArray<FString>& OutFileNames, FString& OutError)
+{
+	OutFileNames.Reset();
+	OutError.Reset();
+
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	TSet<FString> Seen;
+	const bool bIterated = PlatformFile.IterateDirectory(*VirtualDirectory, [&OutFileNames, &Seen](const TCHAR* FilenameOrDirectory, bool bIsDirectory)
+	{
+		if (!bIsDirectory)
+		{
+			const FString CleanName = FPaths::GetCleanFilename(FilenameOrDirectory);
+			if (!CleanName.IsEmpty() && !Seen.Contains(CleanName))
+			{
+				Seen.Add(CleanName);
+				OutFileNames.Add(CleanName);
+			}
+		}
+		return true;
+	});
+	if (!bIterated && OutFileNames.IsEmpty())
+	{
+		OutError = FString::Printf(TEXT("Cannot enumerate UFS directory %s."), *VirtualDirectory);
+		return false;
+	}
+	OutFileNames.Sort();
+	return true;
+}
+
+bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutError,
+	const std::atomic<bool>* Abandoned)
+{
+	OutBytes.Reset();
+	OutError.Reset();
+
+	if (Abandoned != nullptr && Abandoned->load())
+	{
+		OutError = TEXT("Content activation was cancelled.");
+		return false;
+	}
+
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	TUniquePtr<IFileHandle> Handle(PlatformFile.OpenRead(*VirtualPath));
+	if (!Handle.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Cannot open UFS file %s."), *VirtualPath);
+		return false;
+	}
+
+	const int64 Size = Handle->Size();
+	if (Size < 0 || Size > static_cast<int64>(MAX_int32))
+	{
+		OutError = FString::Printf(TEXT("UFS file %s has an unsupported size %lld."), *VirtualPath, static_cast<long long>(Size));
+		return false;
+	}
+
+	OutBytes.SetNumUninitialized(static_cast<int32>(Size));
+	int64 Offset = 0;
+	while (Offset < Size)
+	{
+		if (Abandoned != nullptr && Abandoned->load())
+		{
+			OutBytes.Reset();
+			OutError = TEXT("Content activation was cancelled.");
+			return false;
+		}
+		const int64 Chunk = FMath::Min<int64>(Size - Offset, static_cast<int64>(kUfsReadChunkBytes));
+		if (!Handle->ReadAt(OutBytes.GetData() + Offset, Chunk, Offset))
+		{
+			OutBytes.Reset();
+			OutError = FString::Printf(TEXT("Failed to read UFS file %s at offset %lld."), *VirtualPath, static_cast<long long>(Offset));
+			return false;
+		}
+		Offset += Chunk;
+	}
+	return true;
+}
+
+bool ReadFileText(const FString& VirtualPath, FString& OutText, FString& OutError,
+	const std::atomic<bool>* Abandoned)
+{
+	OutText.Reset();
+	TArray<uint8> Bytes;
+	if (!ReadFileBytes(VirtualPath, Bytes, OutError, Abandoned))
+	{
+		return false;
+	}
+	FFileHelper::BufferToString(OutText, Bytes.GetData(), Bytes.Num());
+	return true;
+}
+}

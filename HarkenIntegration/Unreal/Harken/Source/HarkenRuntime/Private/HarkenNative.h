@@ -21,6 +21,7 @@ std::atomic<int32>& HarkenInspectionsInProgress();
 struct FHarkenNative
 {
 	VnResult (*QueryAbiVersion)(VnAbiVersionInfo*) = nullptr;
+	VnResult (*QueryPackFormatVersion)(VnPackFormatVersionInfo*) = nullptr;
 	VnResult (*Init)(const VnConfig*) = nullptr;
 	VnResult (*Term)() = nullptr;
 	VnResult (*Update)() = nullptr;
@@ -28,10 +29,18 @@ struct FHarkenNative
 	VnResult (*RenderHostOutput)(float*, uint32_t, uint32_t) = nullptr;
 	VnResult (*InspectCanonicalPack)(const VnPackInspectDescV1*, VnPackInspectReportV1*) = nullptr;
 	VnResult (*ActivateCanonicalPackSet)(const VnCanonicalPackSetActivationDescV2*, VnCanonicalPackSetActivationReportV1*) = nullptr;
+	VnResult (*BeginStreamSource)(VnSoundId, uint32_t, const VnByteSourceDescV1*, VnStreamSourceRequest*) = nullptr;
+	VnResult (*QueryStreamSource)(VnStreamSourceRequest, VnStreamSourceInfoV1*) = nullptr;
+	VnResult (*CancelStreamSource)(VnStreamSourceRequest) = nullptr;
+	VnResult (*CommitStreamSource)(VnStreamSourceRequest) = nullptr;
+	VnResult (*UnregisterStreamFile)(VnSoundId) = nullptr;
 	VnResult (*PostAction)(const VnPostActionDesc*, VnActionFiringHandle*) = nullptr;
 	VnResult (*SetValue)(VnVariableId, float) = nullptr;
 	VnResult (*SetValueByLabelId)(VnVariableId, VnObjectId, VnEmitterHandle) = nullptr;
 	VnResult (*CaptureSnapshot)(VnSnapshot*) = nullptr;
+
+	uint32 PackFormatOldest = 0;
+	uint32 PackFormatNewest = 0;
 
 	static const FHarkenNative* Load(FString& OutError);
 

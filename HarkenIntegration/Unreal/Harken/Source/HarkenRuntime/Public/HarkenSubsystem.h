@@ -14,7 +14,7 @@ class UHarkenOutputSound;
 class USoundSubmix;
 struct FHarkenNative;
 struct FHarkenOutputGate;
-struct FHarkenLoosePack;
+struct FHarkenPreparedPack;
 
 UENUM(BlueprintType)
 enum class EHarkenSessionState : uint8
@@ -47,6 +47,8 @@ struct FHarkenOutputStats
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentDirectory;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentIdentity;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString LastError;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SupportedPackFormatMin = 0;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SupportedPackFormatMax = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionSampleRate = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionChannels = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionBlockFrames = 0;
@@ -87,6 +89,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Harken", meta = (WorldContext = "WorldContextObject"))
 	static UHarkenSubsystem* Get(const UObject* WorldContextObject);
 
+	UFUNCTION(BlueprintPure, Category = "Harken")
+	static FString GetDefaultPlatformDirectoryName();
+
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool StartSession(FString& OutError);
 
@@ -108,6 +113,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Harken")
 	FString GetLastError() const { return LastError; }
 
+	// Accepts a Project Content relative UFS path (e.g. "Harken/Sample/macOS" or "/Game/Harken/Sample/macOS")
+	// or an absolute directory path for editor verification. All reads go through UFS and Core byte sources.
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool ActivatePackDirectory(const FString& Directory, FString& OutError);
 
@@ -116,6 +123,13 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	void CancelContentActivation();
+
+	// Registers an external streaming media file through UFS and Core's callback stream source API.
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	bool RegisterStreamMedia(const FString& SoundId, const FString& FilePath, FString& OutError);
+
+	UFUNCTION(BlueprintCallable, Category = "Harken")
+	bool UnregisterStreamMedia(const FString& SoundId, FString& OutError);
 
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	bool PostAction(const FString& ActionId, FString& OutError);
@@ -142,8 +156,8 @@ private:
 	bool Tick(float DeltaSeconds);
 	bool StartSessionInternal(FString& OutError);
 	bool ActivatePackDirectoryInternal(const FString& Directory, FString& OutError);
-	bool ActivateLoosePacks(TArray<FHarkenLoosePack>& Packs, const FString& Directory, FString& OutError);
-	void FinishAsyncActivation(bool bPrepared, TArray<FHarkenLoosePack> Packs, FString PrepareError, FString Directory);
+	bool ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs, const FString& Directory, FString& OutError);
+	void FinishAsyncActivation(bool bPrepared, TArray<FHarkenPreparedPack> Packs, FString PrepareError, FString Directory);
 	bool PostActionInternal(const FString& ActionId, FString& OutError);
 	bool RequireRunning(FString& OutError) const;
 	// Refuses before taking the Core lock: nothing can be addressed until content is activated.
