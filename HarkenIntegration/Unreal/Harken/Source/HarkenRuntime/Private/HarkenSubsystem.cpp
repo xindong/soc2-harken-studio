@@ -941,7 +941,7 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 	// Ownership transferred to Core on VN_OK; Core invokes ReleaseCallback after all readers drain.
 	for (TUniquePtr<FHarkenUfsByteSource>& Source : OwnedSources)
 	{
-		Source.Release();
+		(void)Source.Release();
 	}
 
 	LastError.Reset();
@@ -1005,7 +1005,7 @@ bool UHarkenSubsystem::RegisterStreamMedia(const FString& SoundId, const FString
 	}
 
 	// Core owns the byte source lease once BeginStreamSource returns VN_OK.
-	Source.Release();
+	(void)Source.Release();
 
 	const double Deadline = FPlatformTime::Seconds() + kStreamRegisterTimeoutSeconds;
 	VnStreamSourceInfoV1 Info{};
