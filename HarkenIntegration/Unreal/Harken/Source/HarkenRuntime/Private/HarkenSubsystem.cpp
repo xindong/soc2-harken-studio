@@ -22,6 +22,7 @@
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
 #include "Sound/SoundSubmix.h"
+#include "UObject/Package.h"
 
 namespace
 {
