@@ -6,7 +6,7 @@ public class HarkenEditor : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
-		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
-		PrivateDependencyModuleNames.Add("HarkenRuntime");
+		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "HarkenRuntime" });
+		PrivateDependencyModuleNames.AddRange(new[] { "AssetRegistry", "Json", "UnrealEd" });
 	}
 }

@@ -1,0 +1,495 @@
+#if WITH_DEV_AUTOMATION_TESTS
+
+#include "HarkenAssets.h"
+#include "HarkenFileSource.h"
+#include "HarkenPackInspection.h"
+#include "HarkenSpatial.h"
+#include "HarkenSubsystem.h"
+#include "HarkenTypes.h"
+
+#include "AudioDevice.h"
+#include "Dom/JsonObject.h"
+#include "Engine/Engine.h"
+#include "Engine/GameInstance.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/AutomationTest.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Guid.h"
+#include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "UObject/Package.h"
+
+#include <limits>
+
+namespace
+{
+bool FindStagedSampleDirectory(FString& OutRelativeDir, FString& OutVirtualDir, FString& OutPlayRainGuid, FString& OutStopRainGuid)
+{
+	OutRelativeDir = FString::Printf(TEXT("Harken/Sample/%s"), *UHarkenSubsystem::GetDefaultPlatformDirectoryName());
+	bool bRelative = false;
+	FString Error;
+	if (!HarkenFileSource::ResolveContentPath(OutRelativeDir, OutVirtualDir, bRelative, Error))
+	{
+		return false;
+	}
+	TArray<FString> Files;
+	if (!HarkenFileSource::ListDirectoryFiles(OutVirtualDir, Files, Error) ||
+		!Files.Contains(TEXT("Init.bytes")) ||
+		!Files.Contains(TEXT("PlayRain.json")) ||
+		!Files.Contains(TEXT("StopRain.json")))
+	{
+		return false;
+	}
+
+	auto ReadActionGuid = [&OutVirtualDir](const TCHAR* FileName, FString& OutGuid) -> bool
+	{
+		FString Text;
+		FString ReadErr;
+		TSharedPtr<FJsonObject> Json;
+		return HarkenFileSource::ReadFileText(FPaths::Combine(OutVirtualDir, FileName), Text, ReadErr) &&
+			FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Text), Json) &&
+			Json.IsValid() &&
+			Json->TryGetStringField(TEXT("guid"), OutGuid);
+	};
+
+	return ReadActionGuid(TEXT("PlayRain.json"), OutPlayRainGuid) &&
+		ReadActionGuid(TEXT("StopRain.json"), OutStopRainGuid);
+}
+}
+
+BEGIN_DEFINE_SPEC(FHarkenContentSpec, "Harken.Runtime.Content",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ProductFilter)
+FString TempRoot;
+END_DEFINE_SPEC(FHarkenContentSpec)
+
+void FHarkenContentSpec::Define()
+{
+	BeforeEach([this]()
+	{
+		TempRoot = FPaths::ConvertRelativePathToFull(
+			FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("HarkenContentSpec"), FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+		IFileManager::Get().MakeDirectory(*TempRoot, true);
+	});
+
+	AfterEach([this]()
+	{
+		if (!TempRoot.IsEmpty())
+		{
+			IFileManager::Get().DeleteDirectory(*TempRoot, false, true);
+			TempRoot.Reset();
+		}
+	});
+
+	Describe("Spatial coordinate conversion", [this]()
+	{
+		It("converts UE left-handed cm Z-up positions and directions to Harken right-handed m Y-up -Z forward", [this]()
+		{
+			// Position sample: UE (100, 200, 300) cm -> Harken (+2.0, +3.0, -1.0) m.
+			FVector3f HkPos = FVector3f::ZeroVector;
+			TestTrue(TEXT("position converts"), HarkenSpatial::UnrealPositionToHarken(FVector(100.0, 200.0, 300.0), HkPos));
+			TestEqual(TEXT("Hx = +Uy * 0.01"), HkPos.X, 2.0f, 1e-5f);
+			TestEqual(TEXT("Hy = +Uz * 0.01"), HkPos.Y, 3.0f, 1e-5f);
+			TestEqual(TEXT("Hz = -Ux * 0.01"), HkPos.Z, -1.0f, 1e-5f);
+
+			FVector RoundTripPos = FVector::ZeroVector;
+			TestTrue(TEXT("position roundtrips"), HarkenSpatial::HarkenPositionToUnreal(HkPos, RoundTripPos));
+			TestTrue(TEXT("roundtrip matches UE cm"), RoundTripPos.Equals(FVector(100.0, 200.0, 300.0), 1e-3));
+
+			// Cardinal direction samples (must NOT be scaled by 0.01).
+			FVector3f HkDir = FVector3f::ZeroVector;
+			TestTrue(TEXT("UE Forward (+X) -> Harken -Z"),
+				HarkenSpatial::UnrealDirectionToHarken(FVector(50.0, 0.0, 0.0), HkDir));
+			TestTrue(TEXT("Forward matches (0, 0, -1)"), HkDir.Equals(FVector3f(0.0f, 0.0f, -1.0f), 1e-5f));
+
+			TestTrue(TEXT("UE Right (+Y) -> Harken +X"),
+				HarkenSpatial::UnrealDirectionToHarken(FVector(0.0, 25.0, 0.0), HkDir));
+			TestTrue(TEXT("Right matches (1, 0, 0)"), HkDir.Equals(FVector3f(1.0f, 0.0f, 0.0f), 1e-5f));
+
+			TestTrue(TEXT("UE Up (+Z) -> Harken +Y"),
+				HarkenSpatial::UnrealDirectionToHarken(FVector(0.0, 0.0, 10.0), HkDir));
+			TestTrue(TEXT("Up matches (0, 1, 0)"), HkDir.Equals(FVector3f(0.0f, 1.0f, 0.0f), 1e-5f));
+
+			TestTrue(TEXT("UE Behind (-X) -> Harken +Z"),
+				HarkenSpatial::UnrealDirectionToHarken(FVector(-3.0, 0.0, 0.0), HkDir));
+			TestTrue(TEXT("Behind matches (0, 0, 1)"), HkDir.Equals(FVector3f(0.0f, 0.0f, 1.0f), 1e-5f));
+
+			// Transform basis preserves right-handed Cross(Forward, Up) == Right across arbitrary rotations.
+			const FTransform Rotated(FRotator(25.0, -60.0, 15.0), FVector(-250.0, 400.0, 150.0));
+			FVector3f BasisPos, BasisForward, BasisUp;
+			TestTrue(TEXT("transform converts"), HarkenSpatial::UnrealTransformToHarkenBasis(Rotated, BasisPos, BasisForward, BasisUp));
+			TestEqual(TEXT("BasisPos.X"), BasisPos.X, 4.0f, 1e-4f);
+			TestEqual(TEXT("BasisPos.Y"), BasisPos.Y, 1.5f, 1e-4f);
+			TestEqual(TEXT("BasisPos.Z"), BasisPos.Z, 2.5f, 1e-4f);
+			TestEqual(TEXT("Forward is unit"), BasisForward.Size(), 1.0f, 1e-4f);
+			TestEqual(TEXT("Up is unit"), BasisUp.Size(), 1.0f, 1e-4f);
+			TestEqual(TEXT("Forward and Up are orthogonal"), FVector3f::DotProduct(BasisForward, BasisUp), 0.0f, 1e-4f);
+
+			// Verify Harken right = Forward x Up matches converted UE Right (+Y axis of transform).
+			FVector3f ExpectedHkRight = FVector3f::ZeroVector;
+			TestTrue(TEXT("UE transform right converts"),
+				HarkenSpatial::UnrealDirectionToHarken(Rotated.GetRotation().GetAxisY(), ExpectedHkRight));
+			// UE FVector3f::CrossProduct is left-handed (A x B = Ay*Bz - Az*By ... standard algebraic cross).
+			const FVector3f ComputedHkRight = FVector3f::CrossProduct(BasisForward, BasisUp);
+			TestTrue(TEXT("Cross(Forward, Up) equals converted UE Right"), ComputedHkRight.Equals(ExpectedHkRight, 1e-4f));
+
+			// Reject zero direction and non-finite inputs.
+			TestFalse(TEXT("zero direction rejected"), HarkenSpatial::UnrealDirectionToHarken(FVector::ZeroVector, HkDir));
+			const double NaN = std::numeric_limits<double>::quiet_NaN();
+			TestFalse(TEXT("NaN position rejected"), HarkenSpatial::UnrealPositionToHarken(FVector(NaN, 0.0, 0.0), HkPos));
+		});
+
+		It("formats and parses canonical object IDs field-wise without FGuid memcpy", [this]()
+		{
+			const FHarkenObjectId Master = FHarkenObjectId::MasterBusId();
+			TestTrue(TEXT("master bus id is valid"), Master.IsValid());
+			TestEqual(TEXT("master bus canonical text"), Master.ToCanonicalString(), FString(TEXT("00000000-0000-0000-0000-000000000001")));
+
+			uint64 High = 0;
+			uint64 Low = 0;
+			TestTrue(TEXT("master bus parses back"), Master.TryToParts(High, Low));
+			TestEqual(TEXT("master high"), High, 0ull);
+			TestEqual(TEXT("master low"), Low, 1ull);
+
+			const FHarkenObjectId Sample(TEXT("4998BCE4-BA2F-4743-A383-0980E7FB35EC"));
+			TestEqual(TEXT("lowercase canonical formatting"), Sample.ToCanonicalString(), FString(TEXT("4998bce4-ba2f-4743-a383-0980e7fb35ec")));
+			TestTrue(TEXT("case-insensitive equality"), Sample == FHarkenObjectId(TEXT("4998bce4-ba2f-4743-a383-0980e7fb35ec")));
+		});
+	});
+
+	Describe("Publication resolution and reference validation", [this]()
+	{
+		It("composes explicit platform and language directories and rejects traversal", [this]()
+		{
+			FString Resolved;
+			FString Error;
+			TestTrue(TEXT("explicit platform and language compose"),
+				UHarkenSubsystem::ResolvePublicationDirectory(TEXT("Harken/Published"), TEXT("Windows"), TEXT("zh-CN"), Resolved, Error));
+			TestEqual(TEXT("resolved path"), Resolved, FString(TEXT("Harken/Published/Windows/zh-CN")));
+
+			TestTrue(TEXT("default platform composes"),
+				UHarkenSubsystem::ResolvePublicationDirectory(TEXT("Harken/Published"), TEXT(""), TEXT(""), Resolved, Error));
+			TestEqual(TEXT("default platform path"), Resolved,
+				FString::Printf(TEXT("Harken/Published/%s"), *UHarkenSubsystem::GetDefaultPlatformDirectoryName()));
+
+			TestFalse(TEXT("rejects traversal in platform"),
+				UHarkenSubsystem::ResolvePublicationDirectory(TEXT("Harken/Published"), TEXT("../Windows"), TEXT(""), Resolved, Error));
+			TestFalse(TEXT("rejects traversal in language"),
+				UHarkenSubsystem::ResolvePublicationDirectory(TEXT("Harken/Published"), TEXT("Windows"), TEXT("../en"), Resolved, Error));
+		});
+
+		It("rejects stale, wrong-project, incompatible-schema, and unloaded reference assets before playback", [this]()
+		{
+			FString RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid;
+			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid))
+			{
+				AddInfo(TEXT("No staged sample directory available; skipping reference validation test."));
+				return;
+			}
+			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			{
+				AddWarning(TEXT("Skipping subsystem reference validation because no Unreal audio device is active."));
+				return;
+			}
+
+			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
+			TestGameInstance->AddToRoot();
+			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
+			Subsystem->AddToRoot();
+			ON_SCOPE_EXIT
+			{
+				Subsystem->StopSession();
+				Subsystem->RemoveFromRoot();
+				TestGameInstance->RemoveFromRoot();
+			};
+
+			FString Error;
+			if (!TestTrue(TEXT("StartSession succeeded"), Subsystem->StartSession(Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			FHarkenInspectedDirectory Inspected;
+			if (!TestTrue(TEXT("InspectDirectory succeeded"), HarkenPackInspection::InspectDirectory(RelativeDir, Inspected, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			if (!TestTrue(TEXT("ActivatePackDirectory succeeded"), Subsystem->ActivatePackDirectory(RelativeDir, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			const FHarkenInspectedPack* PlayRainPackInfo = Inspected.Packs.FindByPredicate(
+				[&PlayRainGuid](const FHarkenInspectedPack& Pack)
+				{
+					return !Pack.bInit && Pack.RootActionId == FHarkenObjectId(PlayRainGuid);
+				});
+			if (!TestNotNull(TEXT("found PlayRain pack info"), PlayRainPackInfo))
+			{
+				return;
+			}
+
+			UHarkenPack* PackAsset = NewObject<UHarkenPack>(GetTransientPackage());
+			PackAsset->ProjectId = PlayRainPackInfo->ProjectId;
+			PackAsset->PackStableIdHex = UHarkenPack::FormatHex64(PlayRainPackInfo->PackStableId);
+			PackAsset->InitPackStableIdHex = UHarkenPack::FormatHex64(PlayRainPackInfo->InitPackStableId);
+			PackAsset->PublicationDirectory = RelativeDir;
+			PackAsset->ContentHashHex = UHarkenPack::FormatHex64(PlayRainPackInfo->ContentHash);
+			PackAsset->PackMetadataVersion = PlayRainPackInfo->PackMetadataVersion;
+
+			UHarkenAction* ActionAsset = NewObject<UHarkenAction>(GetTransientPackage());
+			ActionAsset->ProjectId = PlayRainPackInfo->ProjectId;
+			ActionAsset->ActionId = PlayRainPackInfo->RootActionId;
+			ActionAsset->DisplayName = TEXT("ArbitraryRenamedDisplayName");
+			ActionAsset->PublicationDirectory = RelativeDir;
+			ActionAsset->OwningPack = PackAsset;
+			ActionAsset->PackMetadataVersion = PlayRainPackInfo->PackMetadataVersion;
+
+			TestTrue(TEXT("valid Action asset passes regardless of DisplayName"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+
+			// 1. Stale Action rejected.
+			ActionAsset->bStale = true;
+			TestFalse(TEXT("stale Action rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+			TestTrue(TEXT("stale error is diagnostic"), Error.Contains(TEXT("stale")));
+			ActionAsset->bStale = false;
+
+			// 2. Wrong ProjectId rejected.
+			const FHarkenObjectId OriginalProjectId = ActionAsset->ProjectId;
+			ActionAsset->ProjectId = FHarkenObjectId(TEXT("11111111-2222-3333-4444-555555555555"));
+			TestFalse(TEXT("wrong-project Action rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+			TestTrue(TEXT("project mismatch error is diagnostic"), Error.Contains(TEXT("Project mismatch")));
+			ActionAsset->ProjectId = OriginalProjectId;
+
+			// 3. Incompatible packMetadataVersion rejected.
+			ActionAsset->PackMetadataVersion = 999999;
+			TestFalse(TEXT("incompatible schema Action rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+			TestTrue(TEXT("schema error is diagnostic"), Error.Contains(TEXT("incompatible packMetadataVersion")));
+			ActionAsset->PackMetadataVersion = PlayRainPackInfo->PackMetadataVersion;
+
+			// 4. Content hash generation mismatch rejected.
+			const FString OriginalHash = PackAsset->ContentHashHex;
+			PackAsset->ContentHashHex = TEXT("deadbeefcafebabe");
+			TestFalse(TEXT("generation mismatch rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+			TestTrue(TEXT("generation mismatch error is diagnostic"), Error.Contains(TEXT("generation mismatch")));
+			PackAsset->ContentHashHex = OriginalHash;
+
+			// 5. Companion/binary mismatch in directory rejected during inspection.
+			{
+				const FString MismatchDir = FPaths::Combine(TempRoot, TEXT("companion_mismatch"));
+				IFileManager::Get().MakeDirectory(*MismatchDir, true);
+				TArray<uint8> Bytes;
+				FString Text;
+				if (HarkenFileSource::ReadFileBytes(FPaths::Combine(VirtualDir, TEXT("Init.bytes")), Bytes, Error))
+				{
+					FFileHelper::SaveArrayToFile(Bytes, *FPaths::Combine(MismatchDir, TEXT("Init.bytes")));
+				}
+				if (HarkenFileSource::ReadFileText(FPaths::Combine(VirtualDir, TEXT("Init.json")), Text, Error))
+				{
+					FFileHelper::SaveStringToFile(Text, *FPaths::Combine(MismatchDir, TEXT("Init.json")));
+				}
+				if (HarkenFileSource::ReadFileBytes(FPaths::Combine(VirtualDir, TEXT("PlayRain.bytes")), Bytes, Error))
+				{
+					FFileHelper::SaveArrayToFile(Bytes, *FPaths::Combine(MismatchDir, TEXT("PlayRain.bytes")));
+				}
+				const FString WrongGuidJson = FString::Printf(
+					TEXT("{\"guid\": \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\", \"name\": \"PlayRain\", \"packMetadataVersion\": %d}"),
+					PlayRainPackInfo->PackMetadataVersion);
+				FFileHelper::SaveStringToFile(WrongGuidJson, *FPaths::Combine(MismatchDir, TEXT("PlayRain.json")));
+
+				FHarkenInspectedDirectory BadInspected;
+				TestFalse(TEXT("mismatched companion guid fails inspect"),
+					HarkenPackInspection::InspectDirectory(MismatchDir, BadInspected, Error));
+				TestFalse(TEXT("mismatch error populated"), Error.IsEmpty());
+			}
+		});
+	});
+
+	Describe("Firing handles, leases, emitters, and listener lifecycle", [this]()
+	{
+		It("auto-reaps fire-and-forget handles, enforces lease protection against premature unload, and leaves zero leaks", [this]()
+		{
+			FString RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid;
+			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid))
+			{
+				AddInfo(TEXT("No staged sample directory available; skipping runtime lifecycle test."));
+				return;
+			}
+			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			{
+				AddWarning(TEXT("Skipping subsystem lifecycle checks because no Unreal audio device is active."));
+				return;
+			}
+
+			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
+			TestGameInstance->AddToRoot();
+			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
+			Subsystem->AddToRoot();
+			ON_SCOPE_EXIT
+			{
+				Subsystem->StopSession();
+				Subsystem->RemoveFromRoot();
+				TestGameInstance->RemoveFromRoot();
+			};
+
+			FString Error;
+			if (!TestTrue(TEXT("StartSession succeeded"), Subsystem->StartSession(Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			// Helper to pump the audio device and subsystem maintenance in headless tests so Core drains audio blocks.
+			auto PumpAudioUntil = [Subsystem](TFunctionRef<bool()> Predicate, double TimeoutSeconds = 1.0) -> bool
+			{
+				const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
+				while (FPlatformTime::Seconds() < Deadline)
+				{
+					if (GEngine != nullptr)
+					{
+						FAudioDeviceHandle MainDevice = GEngine->GetMainAudioDevice();
+						if (MainDevice.IsValid())
+						{
+							MainDevice->Update(true);
+						}
+					}
+					Subsystem->RunMaintenancePass();
+					if (Predicate())
+					{
+						return true;
+					}
+					FPlatformProcess::Sleep(0.01f);
+				}
+				Subsystem->RunMaintenancePass();
+				return Predicate();
+			};
+
+			// Master Bus control succeeds before canonical pack set claims Master Bus.
+			TestTrue(TEXT("Master Bus volume set before pack claim"),
+				Subsystem->SetBusVolumeById(FHarkenObjectId::MasterBusId().ToCanonicalString(), 0.0f, 0, Error));
+			TestTrue(TEXT("Master Bus mute toggle off before pack claim"),
+				Subsystem->SetBusMuteById(FHarkenObjectId::MasterBusId().ToCanonicalString(), false, 0, Error));
+
+			// Acquire a resource lease for the sample pack directory.
+			FHarkenPackLeaseHandle Lease;
+			if (!TestTrue(TEXT("AcquirePackDirectoryLease succeeded"),
+				Subsystem->AcquirePackDirectoryLease(nullptr, RelativeDir, Lease, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestEqual(TEXT("1 active lease"), Subsystem->GetOutputStats().ActivePackLeaseCount, 1);
+
+			// Once canonical pack set claims Master Bus, direct VN_BUS_MASTER mutation is cleanly refused by Core.
+			TestFalse(TEXT("Master Bus direct mutation refused while claimed by canonical pack set"),
+				Subsystem->SetBusVolumeById(FHarkenObjectId::MasterBusId().ToCanonicalString(), -3.0f, 0, Error));
+
+			// Premature unload MUST be refused while lease is held.
+			TestFalse(TEXT("UnloadContentIfUnused refused while leased"), Subsystem->UnloadContentIfUnused(Error));
+			TestTrue(TEXT("unload refusal mentions lease"), Error.Contains(TEXT("lease")));
+			TestEqual(TEXT("content remains Ready"), Subsystem->GetContentState(), EHarkenContentState::Ready);
+
+			// Create spatial emitter, move it, and sync listener + distance reference.
+			FHarkenEmitterHandle Emitter;
+			const FTransform EmitterXform(FRotator(0.0, 90.0, 0.0), FVector(200.0, 300.0, 100.0));
+			if (!TestTrue(TEXT("CreateEmitter succeeded"), Subsystem->CreateEmitter(nullptr, EmitterXform, 1.0f, Emitter, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestEqual(TEXT("1 active emitter"), Subsystem->GetOutputStats().ActiveEmitterCount, 1);
+			TestTrue(TEXT("SetEmitterTransform succeeded"),
+				Subsystem->SetEmitterTransform(Emitter, FTransform(FRotator(10.0, -45.0, 0.0), FVector(-100.0, 50.0, 20.0)), Error));
+			TestTrue(TEXT("SetEmitterDistanceScale succeeded"), Subsystem->SetEmitterDistanceScale(Emitter, 2.0f, Error));
+			TestTrue(TEXT("SyncListenerTransform with override succeeded"),
+				Subsystem->SyncListenerTransform(FTransform::Identity, true, FVector(100.0, 0.0, 0.0), Error));
+			TestTrue(TEXT("SyncListenerTransform clear override succeeded"),
+				Subsystem->SyncListenerTransform(FTransform::Identity, false, FVector::ZeroVector, Error));
+
+			// Explicit firing lifecycle on emitter.
+			FHarkenFiringHandle PlayFiring;
+			if (!TestTrue(TEXT("PostActionByIdWithHandle succeeded"),
+				Subsystem->PostActionByIdWithHandle(PlayRainGuid, Emitter, nullptr, PlayFiring, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestTrue(TEXT("firing handle valid"), PlayFiring.IsValid());
+			TestEqual(TEXT("1 explicit firing"), Subsystem->GetOutputStats().ActiveFiringCount, 1);
+
+			// Pump briefly so Core admits the firing, then query.
+			PumpAudioUntil([Subsystem]() { return Subsystem->GetOutputStats().UpdateCalls >= 2; }, 0.2);
+			FHarkenFiringInfo FiringInfo;
+			TestTrue(TEXT("QueryActionFiring succeeded"), Subsystem->QueryActionFiring(PlayFiring, FiringInfo, Error));
+			TestEqual(TEXT("queried ActionId matches"), FiringInfo.ActionId, FHarkenObjectId(PlayRainGuid));
+
+			// Release the lease while PlayRain is still active: content MUST NOT unload prematurely!
+			TestTrue(TEXT("ReleasePackLease succeeded"), Subsystem->ReleasePackLease(Lease, Error));
+			TestEqual(TEXT("0 active leases"), Subsystem->GetOutputStats().ActivePackLeaseCount, 0);
+			if (Subsystem->IsActionFiringActive(PlayFiring))
+			{
+				TestEqual(TEXT("content deferred unload while firing is live"), Subsystem->GetContentState(), EHarkenContentState::Ready);
+			}
+
+			// Stop and release the explicit firing; deferred release/unload completes once Core drains the audio block.
+			TestTrue(TEXT("StopActionFiring succeeded"), Subsystem->StopActionFiring(PlayFiring, 0, Error));
+			TestTrue(TEXT("ReleaseActionFiring succeeded"), Subsystem->ReleaseActionFiring(PlayFiring, Error));
+			TestEqual(TEXT("0 explicit firings after release"), Subsystem->GetOutputStats().ActiveFiringCount, 0);
+			TestTrue(TEXT("content unloaded cleanly after lease and firing drained"),
+				PumpAudioUntil([Subsystem]() { return Subsystem->GetContentState() == EHarkenContentState::None; }, 1.5));
+
+			// Re-activate after unload (verifies revision reset to 1) and test fire-and-forget auto-reap.
+			if (!TestTrue(TEXT("re-ActivatePackDirectory after unload succeeded"),
+				Subsystem->ActivatePackDirectory(RelativeDir, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestTrue(TEXT("fire-and-forget PlayRain succeeded"), Subsystem->PostAction(PlayRainGuid, Error));
+			PumpAudioUntil([Subsystem]() { return Subsystem->GetOutputStats().RenderCalls > 0; }, 0.5);
+			TestTrue(TEXT("fire-and-forget StopRain succeeded"), Subsystem->PostAction(StopRainGuid, Error));
+			TestTrue(TEXT("auto-reap cleared terminal fire-and-forget handles"),
+				PumpAudioUntil([Subsystem]() { return Subsystem->GetOutputStats().AutoReapFiringCount == 0; }, 1.5));
+
+			// Destroy emitter and verify owner GC auto-cleanup + stale-session handle rejection.
+			TestTrue(TEXT("DestroyEmitter succeeded"), Subsystem->DestroyEmitter(Emitter, Error));
+			TestEqual(TEXT("0 emitters after destroy"), Subsystem->GetOutputStats().ActiveEmitterCount, 0);
+
+			{
+				UHarkenPack* TransientOwner = NewObject<UHarkenPack>(GetTransientPackage());
+				FHarkenEmitterHandle OwnedEmitter;
+				TestTrue(TEXT("create owner-bound emitter"),
+					Subsystem->CreateEmitter(TransientOwner, FTransform::Identity, 1.0f, OwnedEmitter, Error));
+				TestEqual(TEXT("1 owner-bound emitter"), Subsystem->GetOutputStats().ActiveEmitterCount, 1);
+				TransientOwner->MarkAsGarbage();
+				CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+				Subsystem->RunMaintenancePass();
+				TestEqual(TEXT("owner-bound emitter cleaned up after owner GC"),
+					Subsystem->GetOutputStats().ActiveEmitterCount, 0);
+			}
+
+			FHarkenEmitterHandle Session1Emitter;
+			TestTrue(TEXT("create emitter for session-generation test"),
+				Subsystem->CreateEmitter(nullptr, FTransform::Identity, 1.0f, Session1Emitter, Error));
+			Subsystem->StopSession();
+			const FHarkenOutputStats StoppedStats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("0 emitters after StopSession"), StoppedStats.ActiveEmitterCount, 0);
+			TestEqual(TEXT("0 firings after StopSession"), StoppedStats.ActiveFiringCount, 0);
+			TestEqual(TEXT("0 auto-reap firings after StopSession"), StoppedStats.AutoReapFiringCount, 0);
+			TestEqual(TEXT("0 seek tickets after StopSession"), StoppedStats.ActiveSeekTicketCount, 0);
+			TestEqual(TEXT("0 leases after StopSession"), StoppedStats.ActivePackLeaseCount, 0);
+
+			TestTrue(TEXT("restart session"), Subsystem->StartSession(Error));
+			TestFalse(TEXT("stale emitter from prior session rejected"),
+				Subsystem->SetEmitterTransform(Session1Emitter, FTransform::Identity, Error));
+			TestTrue(TEXT("error mentions earlier session"), Error.Contains(TEXT("earlier session")));
+		});
+	});
+}
+
+#endif // WITH_DEV_AUTOMATION_TESTS

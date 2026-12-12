@@ -105,14 +105,34 @@ const FHarkenNative* FHarkenNative::Load(FString& OutError)
 		Resolve(Handle, TEXT("Vn_RenderHostOutput"), Native.RenderHostOutput, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_InspectCanonicalPackV1"), Native.InspectCanonicalPack, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_ActivateCanonicalPackSetV2"), Native.ActivateCanonicalPackSet, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_UnloadCanonicalPackSetV1"), Native.UnloadCanonicalPackSet, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_BeginStreamSource"), Native.BeginStreamSource, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_QueryStreamSource"), Native.QueryStreamSource, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_CancelStreamSource"), Native.CancelStreamSource, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_CommitStreamSource"), Native.CommitStreamSource, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_UnregisterStreamFile"), Native.UnregisterStreamFile, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_PostAction"), Native.PostAction, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_StopActionFiring"), Native.StopActionFiring, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_QueryActionFiring"), Native.QueryActionFiring, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_ReleaseActionFiring"), Native.ReleaseActionFiring, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SeekActionFiring"), Native.SeekActionFiring, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_QueryActionSeek"), Native.QueryActionSeek, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_ReleaseActionSeek"), Native.ReleaseActionSeek, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_StopAll"), Native.StopAll, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_CreateEmitter"), Native.CreateEmitter, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_DestroyEmitter"), Native.DestroyEmitter, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetEmitterPosition"), Native.SetEmitterPosition, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetEmitterOrientation"), Native.SetEmitterOrientation, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetEmitterDistanceScale"), Native.SetEmitterDistanceScale, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_StopEmitter"), Native.StopEmitter, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetEmitterValue"), Native.SetEmitterValue, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_SetValue"), Native.SetValue, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_SetValueByLabelId"), Native.SetValueByLabelId, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_QueryVariable"), Native.QueryVariable, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetListener"), Native.SetListener, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetListenerDistanceReference"), Native.SetListenerDistanceReference, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetBusVolume"), Native.SetBusVolume, true, GLoadError) &&
+		Resolve(Handle, TEXT("Vn_SetBusMute"), Native.SetBusMute, true, GLoadError) &&
 		Resolve(Handle, TEXT("Vn_CaptureSnapshot"), Native.CaptureSnapshot, false, GLoadError);
 
 	VnAbiVersionInfo Version{};

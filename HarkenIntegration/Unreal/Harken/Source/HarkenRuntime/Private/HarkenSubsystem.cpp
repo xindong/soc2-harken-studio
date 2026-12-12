@@ -1,11 +1,9 @@
 #include "HarkenSubsystem.h"
 
-#include "Algo/Sort.h"
+#include "Async/Async.h"
 #include "AudioDevice.h"
 #include "AudioDeviceManager.h"
-#include "Async/Async.h"
 #include "Components/AudioComponent.h"
-#include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
 #include "Engine/World.h"
@@ -15,27 +13,14 @@
 #include "HarkenLog.h"
 #include "HarkenNative.h"
 #include "HarkenOutput.h"
+#include "HarkenPackInspection.h"
+#include "HarkenSpatial.h"
 #include "HarkenUpdateThread.h"
 #include "Misc/CoreDelegates.h"
-#include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
-#include "Misc/SecureHash.h"
-#include "Serialization/JsonReader.h"
-#include "Serialization/JsonSerializer.h"
 #include "Sound/SoundSubmix.h"
-
-struct FHarkenPreparedPack
-{
-	FString VirtualPath;
-	TArray<uint8> InspectBytes;
-	uint64 InspectedByteCount = 0;
-	VnObjectId RootAction{};
-	uint64 StableId = 0;
-	FString Digest;
-	bool bInit = false;
-};
 
 namespace
 {
@@ -44,25 +29,61 @@ TWeakObjectPtr<UHarkenSubsystem> GActiveSession;
 constexpr double kStreamRegisterTimeoutSeconds = 5.0;
 constexpr float kStreamPollIntervalSeconds = 0.002f;
 
-bool ParseObjectId(const FString& Text, VnObjectId& OutId)
+bool ParseNativeObjectId(const FString& Text, VnObjectId& OutId)
 {
-	FGuid Guid;
-	if (!FGuid::Parse(Text, Guid) || !Guid.IsValid())
+	uint64 High = 0;
+	uint64 Low = 0;
+	if (!FHarkenObjectId::ParseParts(Text, High, Low))
 	{
+		OutId.high = 0;
+		OutId.low = 0;
 		return false;
 	}
-	OutId.high = (static_cast<uint64>(Guid.A) << 32) | Guid.B;
-	OutId.low = (static_cast<uint64>(Guid.C) << 32) | Guid.D;
+	OutId.high = High;
+	OutId.low = Low;
 	return true;
 }
 
-VnPackByteSpan MakeSpan(const TArray<uint8>& Bytes)
+VnObjectId ToNativeObjectId(const FHarkenObjectId& Id)
 {
-	VnPackByteSpan Span{};
-	Span.structSize = sizeof(Span);
-	Span.bytes = Bytes.GetData();
-	Span.byteCount = static_cast<uint64>(Bytes.Num());
-	return Span;
+	VnObjectId Result{};
+	uint64 High = 0;
+	uint64 Low = 0;
+	if (Id.TryToParts(High, Low))
+	{
+		Result.high = High;
+		Result.low = Low;
+	}
+	return Result;
+}
+
+VnVec3 ToVnVec3(const FVector3f& Value)
+{
+	VnVec3 Result{};
+	Result.x = Value.X;
+	Result.y = Value.Y;
+	Result.z = Value.Z;
+	return Result;
+}
+
+UWorld* ResolveOwnerWorld(const UObject* OwnerContext)
+{
+	if (OwnerContext == nullptr)
+	{
+		return nullptr;
+	}
+	if (UWorld* DirectWorld = const_cast<UWorld*>(Cast<UWorld>(OwnerContext)))
+	{
+		return DirectWorld;
+	}
+	if (GEngine != nullptr)
+	{
+		if (UWorld* ContextWorld = GEngine->GetWorldFromContextObject(OwnerContext, EGetWorldErrorMode::ReturnNull))
+		{
+			return ContextWorld;
+		}
+	}
+	return OwnerContext->GetWorld();
 }
 
 FString DescribePackError(const FHarkenNative* Native, VnResult Code)
@@ -97,227 +118,59 @@ FString DescribeStreamError(VnResult Code)
 	return FString::Printf(TEXT("error %d"), static_cast<int32>(Code));
 }
 
-bool ValidateCompanionMetadata(const FHarkenNative* Native, const FString& CompanionPath, bool bInit,
-	VnObjectId& OutRootAction, FString& OutError, const std::atomic<bool>* Abandoned)
+EHarkenFiringState ToFiringState(VnActionFiringState State)
 {
-	FString CompanionText;
-	if (!HarkenFileSource::ReadFileText(CompanionPath, CompanionText, OutError, Abandoned))
+	switch (State)
 	{
-		if (Abandoned == nullptr || !Abandoned->load())
-		{
-			OutError = FString::Printf(TEXT("Missing or unreadable companion JSON %s."), *CompanionPath);
-		}
-		return false;
+	case VN_ACTION_FIRING_ACTIVE: return EHarkenFiringState::Active;
+	case VN_ACTION_FIRING_STOPPING: return EHarkenFiringState::Stopping;
+	case VN_ACTION_FIRING_TERMINAL_RETAINED: return EHarkenFiringState::TerminalRetained;
+	default: return EHarkenFiringState::Unknown;
 	}
-
-	TSharedPtr<FJsonObject> Companion;
-	if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Companion) || !Companion.IsValid())
-	{
-		OutError = FString::Printf(TEXT("Malformed companion JSON %s."), *CompanionPath);
-		return false;
-	}
-
-	double RawVersion = 0.0;
-	if (!Companion->TryGetNumberField(TEXT("packMetadataVersion"), RawVersion) ||
-		RawVersion < 0.0 || FMath::FloorToDouble(RawVersion) != RawVersion || RawVersion > static_cast<double>(MAX_uint32))
-	{
-		OutError = FString::Printf(TEXT("Companion %s is missing a valid integer packMetadataVersion."), *CompanionPath);
-		return false;
-	}
-
-	const uint32 MetadataVersion = static_cast<uint32>(RawVersion);
-	if (MetadataVersion < Native->PackFormatOldest || MetadataVersion > Native->PackFormatNewest)
-	{
-		OutError = FString::Printf(
-			TEXT("Incompatible packMetadataVersion %u in %s; runtime supports %u..%u."),
-			MetadataVersion, *CompanionPath, Native->PackFormatOldest, Native->PackFormatNewest);
-		return false;
-	}
-
-	if (!bInit)
-	{
-		FString ActionId;
-		if (!Companion->TryGetStringField(TEXT("guid"), ActionId) || !ParseObjectId(ActionId, OutRootAction))
-		{
-			OutError = FString::Printf(TEXT("Cannot read the Action identity from %s."), *CompanionPath);
-			return false;
-		}
-	}
-	return true;
 }
 
-bool LoadUfsPacks(const FHarkenNative* Native, const FString& Directory, TArray<FHarkenPreparedPack>& OutPacks,
-	FString& OutError, const std::atomic<bool>* Abandoned = nullptr)
+EHarkenFiringOutcome ToFiringOutcome(VnActionFiringOutcome Outcome)
 {
-	FString VirtualDirectory;
-	bool bIsContentRelative = false;
-	if (!HarkenFileSource::ResolveContentPath(Directory, VirtualDirectory, bIsContentRelative, OutError))
+	switch (Outcome)
 	{
-		return false;
+	case VN_ACTION_OUTCOME_PENDING: return EHarkenFiringOutcome::Pending;
+	case VN_ACTION_OUTCOME_SUCCEEDED: return EHarkenFiringOutcome::Succeeded;
+	case VN_ACTION_OUTCOME_SUCCEEDED_WITH_STEP_FAILURE: return EHarkenFiringOutcome::SucceededWithStepFailure;
+	case VN_ACTION_OUTCOME_FAILED: return EHarkenFiringOutcome::Failed;
+	case VN_ACTION_OUTCOME_CANCELLED: return EHarkenFiringOutcome::Cancelled;
+	default: return EHarkenFiringOutcome::Pending;
 	}
-
-	TArray<FString> FileNames;
-	if (!HarkenFileSource::ListDirectoryFiles(VirtualDirectory, FileNames, OutError))
-	{
-		return false;
-	}
-
-	TMap<FString, FString> PackFiles;
-	TMap<FString, FString> CompanionFiles;
-	TArray<FString> PackKeys;
-	TArray<FString> CompanionKeys;
-
-	for (const FString& FileName : FileNames)
-	{
-		const FString Extension = FPaths::GetExtension(FileName, false);
-		const FString BaseName = FPaths::GetBaseFilename(FileName);
-		const FString Key = BaseName.ToLower();
-		if (Extension.Equals(TEXT("bytes"), ESearchCase::IgnoreCase))
-		{
-			PackFiles.Add(Key, FileName);
-			PackKeys.Add(Key);
-		}
-		else if (Extension.Equals(TEXT("json"), ESearchCase::IgnoreCase))
-		{
-			CompanionFiles.Add(Key, FileName);
-			CompanionKeys.Add(Key);
-		}
-	}
-
-	PackKeys.Sort();
-	CompanionKeys.Sort();
-
-	// Reject orphan companion files whose corresponding .bytes pack is missing before playback.
-	for (const FString& CompanionKey : CompanionKeys)
-	{
-		if (!PackFiles.Contains(CompanionKey))
-		{
-			const FString CompanionPath = FPaths::Combine(VirtualDirectory, CompanionFiles[CompanionKey]);
-			FString CompanionText;
-			TSharedPtr<FJsonObject> Json;
-			if (HarkenFileSource::ReadFileText(CompanionPath, CompanionText, OutError, Abandoned) &&
-				FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CompanionText), Json) &&
-				Json.IsValid() && Json->HasField(TEXT("packMetadataVersion")))
-			{
-				const FString ExpectedPackPath = FPaths::ChangeExtension(CompanionPath, TEXT("bytes"));
-				OutError = FString::Printf(TEXT("Missing pack file %s for companion %s."), *ExpectedPackPath, *CompanionPath);
-				return false;
-			}
-			if (Abandoned != nullptr && Abandoned->load())
-			{
-				OutError = TEXT("Content activation was cancelled.");
-				return false;
-			}
-		}
-	}
-
-	for (const FString& PackKey : PackKeys)
-	{
-		if (Abandoned != nullptr && Abandoned->load())
-		{
-			OutError = TEXT("Content activation was cancelled.");
-			return false;
-		}
-
-		const FString& PackFileName = PackFiles[PackKey];
-		FHarkenPreparedPack Pack;
-		Pack.VirtualPath = FPaths::Combine(VirtualDirectory, PackFileName);
-		Pack.bInit = PackKey == TEXT("init");
-
-		const FString* CompanionFileName = CompanionFiles.Find(PackKey);
-		if (CompanionFileName == nullptr)
-		{
-			const FString ExpectedCompanionPath = FPaths::ChangeExtension(Pack.VirtualPath, TEXT("json"));
-			OutError = FString::Printf(TEXT("Missing companion JSON %s for pack %s."), *ExpectedCompanionPath, *Pack.VirtualPath);
-			return false;
-		}
-
-		const FString CompanionPath = FPaths::Combine(VirtualDirectory, *CompanionFileName);
-		if (!ValidateCompanionMetadata(Native, CompanionPath, Pack.bInit, Pack.RootAction, OutError, Abandoned))
-		{
-			return false;
-		}
-
-		if (!HarkenFileSource::ReadFileBytes(Pack.VirtualPath, Pack.InspectBytes, OutError, Abandoned))
-		{
-			return false;
-		}
-		if (Pack.InspectBytes.IsEmpty())
-		{
-			OutError = FString::Printf(TEXT("Pack file %s is empty."), *Pack.VirtualPath);
-			return false;
-		}
-		Pack.InspectedByteCount = static_cast<uint64>(Pack.InspectBytes.Num());
-		OutPacks.Add(MoveTemp(Pack));
-	}
-
-	const int32 InitIndex = OutPacks.IndexOfByPredicate([](const FHarkenPreparedPack& Pack) { return Pack.bInit; });
-	if (InitIndex == INDEX_NONE)
-	{
-		OutError = FString::Printf(TEXT("No Init.bytes in %s."), *VirtualDirectory);
-		return false;
-	}
-	OutPacks.Swap(0, InitIndex);
-	return true;
 }
 
-// Inspection may run on a worker. It reads engine state on entry, so each Core call holds the Core lock;
-// an abandoned load is checked under that lock and no longer enters the Core, which would stall the
-// update thread of a later session.
-bool InspectUfsPacks(const FHarkenNative* Native, TArray<FHarkenPreparedPack>& Packs, FString& OutError,
-	const std::atomic<bool>* Abandoned = nullptr)
+EHarkenFiringTerminalReason ToTerminalReason(VnActionTerminalReason Reason)
 {
-	for (FHarkenPreparedPack& Pack : Packs)
+	switch (Reason)
 	{
-		VnPackInspectDescV1 Inspect{};
-		Inspect.structSize = sizeof(Inspect);
-		Inspect.pack = MakeSpan(Pack.InspectBytes);
-		if (!Pack.bInit)
-		{
-			Inspect.init = MakeSpan(Packs[0].InspectBytes);
-			Inspect.rootActionId = Pack.RootAction;
-		}
-		Inspect.maxInputBytes = static_cast<uint64>(Pack.InspectBytes.Num()) + static_cast<uint64>(Packs[0].InspectBytes.Num()) + 4096;
-		VnPackInspectReportV1 Report{};
-		Report.structSize = sizeof(Report);
-		VnResult Inspected;
-		{
-			HarkenInspectionsInProgress().fetch_add(1);
-			ON_SCOPE_EXIT { HarkenInspectionsInProgress().fetch_sub(1); };
-			{
-				// Held per pack so the update thread can run between packs.
-				FScopeLock Lock(&HarkenCoreLock());
-				if (Abandoned != nullptr && Abandoned->load())
-				{
-					OutError = TEXT("Content activation was cancelled.");
-					return false;
-				}
-				Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
-			}
-		}
-		if (Inspected != VN_OK)
-		{
-			OutError = FString::Printf(TEXT("Inspecting %s failed: %s."),
-				*Pack.VirtualPath, *DescribePackError(Native, Inspected));
-			return false;
-		}
-		Pack.StableId = Report.packStableId;
-		FMD5 Md5;
-		Md5.Update(Pack.InspectBytes.GetData(), Pack.InspectBytes.Num());
-		FMD5Hash Hash;
-		Hash.Set(Md5);
-		Pack.Digest = LexToString(Hash);
+	case VN_ACTION_TERMINAL_NONE: return EHarkenFiringTerminalReason::None;
+	case VN_ACTION_TERMINAL_NATURAL: return EHarkenFiringTerminalReason::Natural;
+	case VN_ACTION_TERMINAL_STOP_REQUESTED: return EHarkenFiringTerminalReason::StopRequested;
+	case VN_ACTION_TERMINAL_WORLD_REPLACED: return EHarkenFiringTerminalReason::WorldReplaced;
+	case VN_ACTION_TERMINAL_TRANSPORT_RESET: return EHarkenFiringTerminalReason::TransportReset;
+	case VN_ACTION_TERMINAL_TARGET_GONE: return EHarkenFiringTerminalReason::TargetGone;
+	case VN_ACTION_TERMINAL_CAPACITY: return EHarkenFiringTerminalReason::Capacity;
+	case VN_ACTION_TERMINAL_DEADLINE: return EHarkenFiringTerminalReason::Deadline;
+	case VN_ACTION_TERMINAL_GENERATION_EXHAUSTED: return EHarkenFiringTerminalReason::GenerationExhausted;
+	case VN_ACTION_TERMINAL_MEDIA_NOT_READY: return EHarkenFiringTerminalReason::MediaNotReady;
+	case VN_ACTION_TERMINAL_CAPABILITY_UNAVAILABLE: return EHarkenFiringTerminalReason::CapabilityUnavailable;
+	case VN_ACTION_TERMINAL_RUNTIME_ERROR: return EHarkenFiringTerminalReason::RuntimeError;
+	default: return EHarkenFiringTerminalReason::None;
 	}
+}
 
-	// Release temporary inspection buffers now that Core will read Packs on demand through UFS byte sources.
-	for (FHarkenPreparedPack& Pack : Packs)
+EHarkenSeekState ToSeekState(VnActionSeekState State)
+{
+	switch (State)
 	{
-		Pack.InspectBytes.Empty();
+	case VN_ACTION_SEEK_ACCEPTED: return EHarkenSeekState::Accepted;
+	case VN_ACTION_SEEK_APPLIED: return EHarkenSeekState::Applied;
+	case VN_ACTION_SEEK_CANCELLED: return EHarkenSeekState::Cancelled;
+	default: return EHarkenSeekState::Unknown;
 	}
-
-	Algo::Sort(MakeArrayView(Packs.GetData() + 1, Packs.Num() - 1),
-		[](const FHarkenPreparedPack& Left, const FHarkenPreparedPack& Right) { return Left.StableId < Right.StableId; });
-	return true;
 }
 }
 
@@ -351,11 +204,33 @@ FString UHarkenSubsystem::GetDefaultPlatformDirectoryName()
 #endif
 }
 
+bool UHarkenSubsystem::ResolvePublicationDirectory(const FString& RootDirectory, const FString& PlatformOverride,
+	const FString& Language, FString& OutDirectory, FString& OutError)
+{
+	return HarkenPackInspection::ResolvePublicationDirectory(RootDirectory, PlatformOverride, Language, OutDirectory, OutError);
+}
+
 void UHarkenSubsystem::Deinitialize()
 {
 	bDeinitializing = true;
 	StopSession();
 	Super::Deinitialize();
+}
+
+void UHarkenSubsystem::ResetActiveContentMetadata()
+{
+	ContentDirectory.Reset();
+	ContentVirtualDirectory.Reset();
+	ContentIdentity.Reset();
+	ActiveProjectId = FHarkenObjectId();
+	ActiveInitHandle = 0;
+	ActiveInitPackStableId = 0;
+	ActiveSetRevision = 0;
+	ActiveMemberHandles.Empty();
+	ActivePackContentHashes.Empty();
+	ActiveActionIds.Empty();
+	bContentManagedByLeases = false;
+	bPendingUnloadWhenIdle = false;
 }
 
 bool UHarkenSubsystem::StartSession(FString& OutError)
@@ -461,8 +336,14 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 
 	++Generation;
 	ContentState = EHarkenContentState::None;
-	ContentDirectory.Reset();
-	ContentIdentity.Reset();
+	ResetActiveContentMetadata();
+	AutoReapFirings.Empty();
+	TrackedFirings.Empty();
+	TrackedSeekTickets.Empty();
+	TrackedEmitters.Empty();
+	TrackedLeases.Empty();
+	ListenerDistanceRefEmitter = 0;
+	bListenerDistanceRefActive = false;
 	LastError.Reset();
 	bHostSuspended = false;
 	bApplicationInBackground = false;
@@ -503,14 +384,58 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateUObject(this, &UHarkenSubsystem::Tick));
 	BackgroundHandle = FCoreDelegates::ApplicationWillEnterBackgroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationBackground);
 	ForegroundHandle = FCoreDelegates::ApplicationHasEnteredForegroundDelegate.AddUObject(this, &UHarkenSubsystem::OnApplicationForeground);
+	WorldTearDownHandle = FWorldDelegates::OnWorldBeginTearDown.AddUObject(this, &UHarkenSubsystem::OnWorldBeginTearDown);
 	GActiveSession = this;
 	State = EHarkenSessionState::Running;
 	RefreshOutputGate();
+	UpdateListenerFromAudioDevice(Device.GetAudioDevice());
 	return true;
 }
 
+void UHarkenSubsystem::ClearAllTrackedResourcesInCore()
+{
+	if (bCoreInitialized && Native != nullptr)
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		for (const TPair<uint64, FTrackedSeekTicket>& Pair : TrackedSeekTickets)
+		{
+			Native->ReleaseActionSeek(Pair.Key);
+		}
+		for (const uint64 Handle : AutoReapFirings)
+		{
+			Native->ReleaseActionFiring(Handle);
+		}
+		for (const TPair<uint64, FTrackedFiring>& Pair : TrackedFirings)
+		{
+			Native->StopActionFiring(Pair.Key, 0);
+			Native->ReleaseActionFiring(Pair.Key);
+		}
+		if (bListenerDistanceRefActive)
+		{
+			Native->SetListenerDistanceReference(0);
+		}
+		if (ListenerDistanceRefEmitter != 0)
+		{
+			Native->DestroyEmitter(ListenerDistanceRefEmitter);
+		}
+		for (const TPair<uint64, FTrackedEmitter>& Pair : TrackedEmitters)
+		{
+			Native->StopEmitter(Pair.Key, 0);
+			Native->DestroyEmitter(Pair.Key);
+		}
+	}
+
+	AutoReapFirings.Empty();
+	TrackedFirings.Empty();
+	TrackedSeekTickets.Empty();
+	TrackedEmitters.Empty();
+	TrackedLeases.Empty();
+	ListenerDistanceRefEmitter = 0;
+	bListenerDistanceRefActive = false;
+}
+
 // Order matters: refuse new work, revoke the output and wait for generator calls in flight, stop the
-// control thread, and only then terminate the Core.
+// control thread, release tracked Core resources, and only then terminate the Core.
 void UHarkenSubsystem::StopSession()
 {
 	const bool bWasLoading = ContentState == EHarkenContentState::Loading;
@@ -526,8 +451,10 @@ void UHarkenSubsystem::StopSession()
 	}
 	FCoreDelegates::ApplicationWillEnterBackgroundDelegate.Remove(BackgroundHandle);
 	FCoreDelegates::ApplicationHasEnteredForegroundDelegate.Remove(ForegroundHandle);
+	FWorldDelegates::OnWorldBeginTearDown.Remove(WorldTearDownHandle);
 	BackgroundHandle.Reset();
 	ForegroundHandle.Reset();
+	WorldTearDownHandle.Reset();
 
 	if (Gate.IsValid())
 	{
@@ -539,6 +466,7 @@ void UHarkenSubsystem::StopSession()
 		OutputComponent->Stop();
 	}
 	UpdateThread.Reset();
+	ClearAllTrackedResourcesInCore();
 	if (bCoreInitialized && Native != nullptr)
 	{
 		FScopeLock Lock(&HarkenCoreLock());
@@ -553,8 +481,7 @@ void UHarkenSubsystem::StopSession()
 	}
 	++Generation;
 	ContentState = EHarkenContentState::None;
-	ContentDirectory.Reset();
-	ContentIdentity.Reset();
+	ResetActiveContentMetadata();
 	bHostSuspended = false;
 	bApplicationInBackground = false;
 	State = EHarkenSessionState::Stopped;
@@ -590,17 +517,17 @@ void UHarkenSubsystem::SuspendSession()
 
 void UHarkenSubsystem::ResumeSession()
 {
-	bHostSuspended = false;
-	ApplySuspendReasons();
+	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
+	{
+		bHostSuspended = false;
+		ApplySuspendReasons();
+	}
 }
 
 void UHarkenSubsystem::OnApplicationBackground()
 {
-	if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
-	{
-		bApplicationInBackground = true;
-		ApplySuspendReasons();
-	}
+	bApplicationInBackground = true;
+	ApplySuspendReasons();
 }
 
 void UHarkenSubsystem::OnApplicationForeground()
@@ -609,7 +536,6 @@ void UHarkenSubsystem::OnApplicationForeground()
 	ApplySuspendReasons();
 }
 
-// The session runs only when neither the caller nor the application lifecycle holds it suspended.
 void UHarkenSubsystem::ApplySuspendReasons()
 {
 	const bool bShouldSuspend = bHostSuspended || bApplicationInBackground;
@@ -673,6 +599,358 @@ void UHarkenSubsystem::FailSession(const FString& Reason)
 	}
 }
 
+void UHarkenSubsystem::ReapAutoFirings()
+{
+	if (!bCoreInitialized || Native == nullptr || AutoReapFirings.IsEmpty())
+	{
+		return;
+	}
+
+	FScopeLock Lock(&HarkenCoreLock());
+	for (int32 Index = AutoReapFirings.Num() - 1; Index >= 0; --Index)
+	{
+		const uint64 Handle = AutoReapFirings[Index];
+		VnActionFiringInfo Info{};
+		Info.structSize = sizeof(Info);
+		const VnResult Queried = Native->QueryActionFiring(Handle, &Info);
+		if (Queried != VN_OK || Info.state == VN_ACTION_FIRING_TERMINAL_RETAINED)
+		{
+			if (Queried == VN_OK)
+			{
+				Native->ReleaseActionFiring(Handle);
+			}
+			AutoReapFirings.RemoveAtSwap(Index, EAllowShrinking::No);
+		}
+	}
+}
+
+bool UHarkenSubsystem::HasLiveFirings() const
+{
+	if (!bCoreInitialized || Native == nullptr)
+	{
+		return false;
+	}
+	if (AutoReapFirings.IsEmpty() && TrackedFirings.IsEmpty())
+	{
+		return false;
+	}
+
+	FScopeLock Lock(&HarkenCoreLock());
+	for (const uint64 Handle : AutoReapFirings)
+	{
+		VnActionFiringInfo Info{};
+		Info.structSize = sizeof(Info);
+		if (Native->QueryActionFiring(Handle, &Info) == VN_OK &&
+			Info.state != VN_ACTION_FIRING_TERMINAL_RETAINED)
+		{
+			return true;
+		}
+	}
+	for (const TPair<uint64, FTrackedFiring>& Pair : TrackedFirings)
+	{
+		VnActionFiringInfo Info{};
+		Info.structSize = sizeof(Info);
+		if (Native->QueryActionFiring(Pair.Key, &Info) == VN_OK &&
+			Info.state != VN_ACTION_FIRING_TERMINAL_RETAINED)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void UHarkenSubsystem::CleanupStaleOwners()
+{
+	TArray<uint64> StaleTickets;
+	for (const TPair<uint64, FTrackedSeekTicket>& Pair : TrackedSeekTickets)
+	{
+		if (Pair.Value.bHasExplicitOwner && Pair.Value.OwnerObject.IsStale())
+		{
+			StaleTickets.Add(Pair.Key);
+		}
+	}
+
+	TArray<uint64> StaleFirings;
+	for (const TPair<uint64, FTrackedFiring>& Pair : TrackedFirings)
+	{
+		if (Pair.Value.bHasExplicitOwner && Pair.Value.OwnerObject.IsStale())
+		{
+			StaleFirings.Add(Pair.Key);
+		}
+	}
+
+	TArray<uint64> StaleEmitters;
+	for (const TPair<uint64, FTrackedEmitter>& Pair : TrackedEmitters)
+	{
+		if (Pair.Value.bHasExplicitOwner && Pair.Value.OwnerObject.IsStale())
+		{
+			StaleEmitters.Add(Pair.Key);
+		}
+	}
+
+	TArray<int64> StaleLeases;
+	for (const TPair<int64, FTrackedPackLease>& Pair : TrackedLeases)
+	{
+		if (Pair.Value.bHasExplicitOwner && Pair.Value.OwnerObject.IsStale())
+		{
+			StaleLeases.Add(Pair.Key);
+		}
+	}
+
+	if (bCoreInitialized && Native != nullptr &&
+		(!StaleTickets.IsEmpty() || !StaleFirings.IsEmpty() || !StaleEmitters.IsEmpty()))
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		for (const uint64 Ticket : StaleTickets)
+		{
+			Native->ReleaseActionSeek(Ticket);
+			TrackedSeekTickets.Remove(Ticket);
+		}
+		for (const uint64 Firing : StaleFirings)
+		{
+			Native->StopActionFiring(Firing, 0);
+			const VnResult ReleaseResult = Native->ReleaseActionFiring(Firing);
+			if (ReleaseResult == VN_IN_USE)
+			{
+				AutoReapFirings.AddUnique(Firing);
+			}
+			TrackedFirings.Remove(Firing);
+		}
+		for (const uint64 Emitter : StaleEmitters)
+		{
+			Native->StopEmitter(Emitter, 0);
+			Native->DestroyEmitter(Emitter);
+			TrackedEmitters.Remove(Emitter);
+		}
+	}
+	else
+	{
+		for (const uint64 Ticket : StaleTickets) { TrackedSeekTickets.Remove(Ticket); }
+		for (const uint64 Firing : StaleFirings) { TrackedFirings.Remove(Firing); }
+		for (const uint64 Emitter : StaleEmitters) { TrackedEmitters.Remove(Emitter); }
+	}
+
+	for (const int64 LeaseId : StaleLeases)
+	{
+		TrackedLeases.Remove(LeaseId);
+	}
+	if (!StaleLeases.IsEmpty() && TrackedLeases.IsEmpty() && bContentManagedByLeases)
+	{
+		bPendingUnloadWhenIdle = true;
+	}
+}
+
+void UHarkenSubsystem::CleanupWorldResources(UWorld* World)
+{
+	if (World == nullptr)
+	{
+		return;
+	}
+
+	TArray<uint64> WorldTickets;
+	for (const TPair<uint64, FTrackedSeekTicket>& Pair : TrackedSeekTickets)
+	{
+		if (Pair.Value.OwnerWorld.Get() == World)
+		{
+			WorldTickets.Add(Pair.Key);
+		}
+	}
+
+	TArray<uint64> WorldFirings;
+	for (const TPair<uint64, FTrackedFiring>& Pair : TrackedFirings)
+	{
+		if (Pair.Value.OwnerWorld.Get() == World)
+		{
+			WorldFirings.Add(Pair.Key);
+		}
+	}
+
+	TArray<uint64> WorldEmitters;
+	for (const TPair<uint64, FTrackedEmitter>& Pair : TrackedEmitters)
+	{
+		if (Pair.Value.OwnerWorld.Get() == World)
+		{
+			WorldEmitters.Add(Pair.Key);
+		}
+	}
+
+	TArray<int64> WorldLeases;
+	for (const TPair<int64, FTrackedPackLease>& Pair : TrackedLeases)
+	{
+		if (Pair.Value.OwnerWorld.Get() == World)
+		{
+			WorldLeases.Add(Pair.Key);
+		}
+	}
+
+	if (bCoreInitialized && Native != nullptr &&
+		(!WorldTickets.IsEmpty() || !WorldFirings.IsEmpty() || !WorldEmitters.IsEmpty()))
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		for (const uint64 Ticket : WorldTickets)
+		{
+			Native->ReleaseActionSeek(Ticket);
+			TrackedSeekTickets.Remove(Ticket);
+		}
+		for (const uint64 Firing : WorldFirings)
+		{
+			Native->StopActionFiring(Firing, 0);
+			const VnResult ReleaseResult = Native->ReleaseActionFiring(Firing);
+			if (ReleaseResult == VN_IN_USE)
+			{
+				AutoReapFirings.AddUnique(Firing);
+			}
+			TrackedFirings.Remove(Firing);
+		}
+		for (const uint64 Emitter : WorldEmitters)
+		{
+			Native->StopEmitter(Emitter, 0);
+			Native->DestroyEmitter(Emitter);
+			TrackedEmitters.Remove(Emitter);
+		}
+	}
+	else
+	{
+		for (const uint64 Ticket : WorldTickets) { TrackedSeekTickets.Remove(Ticket); }
+		for (const uint64 Firing : WorldFirings) { TrackedFirings.Remove(Firing); }
+		for (const uint64 Emitter : WorldEmitters) { TrackedEmitters.Remove(Emitter); }
+	}
+
+	for (const int64 LeaseId : WorldLeases)
+	{
+		TrackedLeases.Remove(LeaseId);
+	}
+	if (!WorldLeases.IsEmpty() && TrackedLeases.IsEmpty() && bContentManagedByLeases)
+	{
+		bPendingUnloadWhenIdle = true;
+		FString UnloadError;
+		if (!HasLiveFirings())
+		{
+			UnloadCanonicalPackSetInternal(UnloadError);
+		}
+	}
+}
+
+void UHarkenSubsystem::OnWorldBeginTearDown(UWorld* World)
+{
+	CleanupWorldResources(World);
+}
+
+void UHarkenSubsystem::UpdateListenerFromAudioDevice(FAudioDevice* Device)
+{
+	if (!bCoreInitialized || Native == nullptr || Device == nullptr || State != EHarkenSessionState::Running)
+	{
+		return;
+	}
+
+	// Guard against empty ListenerProxies: GetListenerPosition asserts if ListenerIndex >= ListenerProxies.Num().
+	FTransform ListenerTransform;
+	if (!Device->GetListenerTransform(0, ListenerTransform))
+	{
+		return;
+	}
+
+	FVector OverridePos = FVector::ZeroVector;
+	FVector BasePos = FVector::ZeroVector;
+	Device->GetListenerPosition(0, OverridePos, true);
+	Device->GetListenerPosition(0, BasePos, false);
+	const bool bHasDistanceRefOverride = !OverridePos.Equals(BasePos, KINDA_SMALL_NUMBER);
+
+	FString IgnoredError;
+	SyncListenerTransform(ListenerTransform, bHasDistanceRefOverride, OverridePos, IgnoredError);
+}
+
+bool UHarkenSubsystem::SyncListenerTransform(const FTransform& ListenerTransform,
+	bool bHasDistanceReferenceOverride, const FVector& DistanceReferenceLocation, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+
+	FVector3f HkPos = FVector3f::ZeroVector;
+	FVector3f HkForward = FVector3f(0.0f, 0.0f, -1.0f);
+	FVector3f HkUp = FVector3f(0.0f, 1.0f, 0.0f);
+	if (!HarkenSpatial::UnrealTransformToHarkenBasis(ListenerTransform, HkPos, HkForward, HkUp))
+	{
+		OutError = TEXT("Listener transform contains non-finite values.");
+		return false;
+	}
+
+	FVector3f HkRefPos = FVector3f::ZeroVector;
+	if (bHasDistanceReferenceOverride && !HarkenSpatial::UnrealPositionToHarken(DistanceReferenceLocation, HkRefPos))
+	{
+		OutError = TEXT("Listener distance reference location contains non-finite values.");
+		return false;
+	}
+
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult ListenerResult = Native->SetListener(ToVnVec3(HkPos), ToVnVec3(HkForward), ToVnVec3(HkUp));
+	if (ListenerResult != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetListener failed with %d."), static_cast<int32>(ListenerResult));
+		return false;
+	}
+
+	if (bHasDistanceReferenceOverride)
+	{
+		if (ListenerDistanceRefEmitter == 0)
+		{
+			VnEmitterHandle RefHandle = 0;
+			const VnResult Created = Native->CreateEmitter(&RefHandle);
+			if (Created != VN_OK)
+			{
+				OutError = FString::Printf(TEXT("Vn_CreateEmitter for listener distance reference failed with %d."), static_cast<int32>(Created));
+				return false;
+			}
+			ListenerDistanceRefEmitter = RefHandle;
+		}
+		const VnResult PosResult = Native->SetEmitterPosition(ListenerDistanceRefEmitter, ToVnVec3(HkRefPos));
+		if (PosResult != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_SetEmitterPosition for listener distance reference failed with %d."), static_cast<int32>(PosResult));
+			return false;
+		}
+		const VnResult RefResult = Native->SetListenerDistanceReference(ListenerDistanceRefEmitter);
+		if (RefResult != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_SetListenerDistanceReference failed with %d."), static_cast<int32>(RefResult));
+			return false;
+		}
+		bListenerDistanceRefActive = true;
+	}
+	else if (bListenerDistanceRefActive)
+	{
+		const VnResult ClearResult = Native->SetListenerDistanceReference(0);
+		if (ClearResult != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_SetListenerDistanceReference(0) failed with %d."), static_cast<int32>(ClearResult));
+			return false;
+		}
+		bListenerDistanceRefActive = false;
+	}
+	return true;
+}
+
+void UHarkenSubsystem::RunMaintenancePass()
+{
+	if (!bCoreInitialized)
+	{
+		return;
+	}
+	ReapAutoFirings();
+	CleanupStaleOwners();
+	if (bPendingUnloadWhenIdle && TrackedLeases.IsEmpty() && !HasLiveFirings())
+	{
+		FString UnloadError;
+		if (!UnloadCanonicalPackSetInternal(UnloadError))
+		{
+			UE_LOG(LogHarken, Warning, TEXT("Deferred content unload failed: %s"), *UnloadError);
+		}
+	}
+}
+
 bool UHarkenSubsystem::Tick(float DeltaSeconds)
 {
 	const double Now = FPlatformTime::Seconds();
@@ -705,6 +983,11 @@ bool UHarkenSubsystem::Tick(float DeltaSeconds)
 				(GeneratorRate != 0 && GeneratorRate != SessionSampleRate))
 			{
 				FailSession(FString::Printf(TEXT("The audio device sample rate changed from %d Hz."), SessionSampleRate));
+			}
+			else if (State == EHarkenSessionState::Running)
+			{
+				RunMaintenancePass();
+				UpdateListenerFromAudioDevice(Device.GetAudioDevice());
 			}
 		}
 	}
@@ -760,23 +1043,24 @@ bool UHarkenSubsystem::ActivatePackDirectoryInternal(const FString& Directory, F
 	{
 		return false;
 	}
-	if (ContentState == EHarkenContentState::Ready)
+	InvalidateActivation();
+	RunMaintenancePass();
+
+	if (ActiveInitHandle != 0 && (!TrackedLeases.IsEmpty() || HasLiveFirings()))
 	{
-		OutError = TEXT("Content is already activated for this session.");
+		OutError = FString::Printf(
+			TEXT("Cannot replace active Harken content while %d lease(s) or live firings are still active."),
+			TrackedLeases.Num());
 		return false;
 	}
-	if (ContentState == EHarkenContentState::Loading)
-	{
-		OutError = TEXT("Content is already being activated for this session.");
-		return false;
-	}
-	TArray<FHarkenPreparedPack> Packs;
-	if (!LoadUfsPacks(Native, Directory, Packs, OutError) || !InspectUfsPacks(Native, Packs, OutError))
+
+	FHarkenInspectedDirectory Inspected;
+	if (!HarkenPackInspection::InspectDirectory(Directory, Inspected, OutError))
 	{
 		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
-	return ActivatePreparedPacks(Packs, Directory, OutError);
+	return ActivateInspectedDirectory(Inspected, OutError);
 }
 
 bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FString& OutError)
@@ -786,58 +1070,105 @@ bool UHarkenSubsystem::ActivatePackDirectoryAsync(const FString& Directory, FStr
 	{
 		return false;
 	}
-	if (ContentState == EHarkenContentState::Ready || ContentState == EHarkenContentState::Loading)
+	if (ContentState == EHarkenContentState::Loading)
 	{
-		OutError = ContentState == EHarkenContentState::Ready ? TEXT("Content is already activated for this session.")
-			: TEXT("Content is already being activated for this session.");
+		OutError = TEXT("Content is already loading for this session.");
+		return false;
+	}
+	RunMaintenancePass();
+	if (ActiveInitHandle != 0 && (!TrackedLeases.IsEmpty() || HasLiveFirings()))
+	{
+		OutError = FString::Printf(
+			TEXT("Cannot replace active Harken content while %d lease(s) or live firings are still active."),
+			TrackedLeases.Num());
 		return false;
 	}
 
-	ContentState = EHarkenContentState::Loading;
 	InvalidateActivation();
 	const uint32 Token = ActivationToken;
-	ActivationAbandoned = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
-	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> Abandoned = ActivationAbandoned;
-	const int32 StartGeneration = Generation;
-	const FHarkenNative* LocalNative = Native;
-	TWeakObjectPtr<UHarkenSubsystem> Weak(this);
-	Async(EAsyncExecution::ThreadPool, [Weak, Directory, Token, StartGeneration, LocalNative, Abandoned]()
+	const int32 RequestGeneration = Generation;
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> Abandoned = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	ActivationAbandoned = Abandoned;
+	ContentState = EHarkenContentState::Loading;
+	RefreshOutputGate();
+
+	TWeakObjectPtr<UHarkenSubsystem> WeakThis(this);
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakThis, Directory, Token, RequestGeneration, Abandoned]()
 	{
-		TArray<FHarkenPreparedPack> Packs;
-		FString Error;
-		const bool bPrepared = LoadUfsPacks(LocalNative, Directory, Packs, Error, Abandoned.Get()) &&
-			InspectUfsPacks(LocalNative, Packs, Error, Abandoned.Get());
-		AsyncTask(ENamedThreads::GameThread, [Weak, Directory, Token, StartGeneration, bPrepared, Packs = MoveTemp(Packs), Error]() mutable
+		FHarkenInspectedDirectory Inspected;
+		FString PrepareError;
+		const bool bPrepared = HarkenPackInspection::InspectDirectory(Directory, Inspected, PrepareError, Abandoned.Get());
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, bPrepared, Inspected = MoveTemp(Inspected), PrepareError = MoveTemp(PrepareError), Token, RequestGeneration]() mutable
 		{
-			UHarkenSubsystem* Self = Weak.Get();
-			if (Self == nullptr || Self->ActivationToken != Token || Self->Generation != StartGeneration)
+			UHarkenSubsystem* Subsystem = WeakThis.Get();
+			if (Subsystem == nullptr || Subsystem->Generation != RequestGeneration || Subsystem->ActivationToken != Token)
 			{
 				return;
 			}
-			Self->FinishAsyncActivation(bPrepared, MoveTemp(Packs), Error, Directory);
+			Subsystem->FinishAsyncActivation(bPrepared, MoveTemp(Inspected), MoveTemp(PrepareError));
 		});
 	});
 	return true;
 }
 
-void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, TArray<FHarkenPreparedPack> Packs, FString PrepareError, FString Directory)
+bool UHarkenSubsystem::ActivatePublication(const FString& RootDirectory, const FString& PlatformOverride,
+	const FString& Language, FString& OutError)
 {
-	FString Error = PrepareError;
-	const bool bSessionLive = State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended;
-	const bool bSucceeded = bSessionLive && bPrepared && ActivatePreparedPacks(Packs, Directory, Error);
-	if (!bSucceeded)
+	FString Directory;
+	if (!ResolvePublicationDirectory(RootDirectory, PlatformOverride, Language, Directory, OutError))
 	{
-		if (Error.IsEmpty())
+		return false;
+	}
+	return ActivatePackDirectory(Directory, OutError);
+}
+
+bool UHarkenSubsystem::ActivatePublicationAsync(const FString& RootDirectory, const FString& PlatformOverride,
+	const FString& Language, FString& OutError)
+{
+	FString Directory;
+	if (!ResolvePublicationDirectory(RootDirectory, PlatformOverride, Language, Directory, OutError))
+	{
+		return false;
+	}
+	return ActivatePackDirectoryAsync(Directory, OutError);
+}
+
+void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, FHarkenInspectedDirectory Inspected, FString PrepareError)
+{
+	ActivationAbandoned.Reset();
+	if (State != EHarkenSessionState::Running || ContentState != EHarkenContentState::Loading)
+	{
+		return;
+	}
+	FString Error = PrepareError;
+	bool bSucceeded = false;
+	if (bPrepared)
+	{
+		if (ActiveInitHandle != 0 && (!TrackedLeases.IsEmpty() || HasLiveFirings()))
 		{
-			RequireRunning(Error);
+			Error = FString::Printf(
+				TEXT("Cannot replace active Harken content while %d lease(s) or live firings are still active."),
+				TrackedLeases.Num());
+			ContentState = EHarkenContentState::Ready;
+			RefreshOutputGate();
 		}
-		ContentState = EHarkenContentState::Failed;
-		LastError = Error;
-		UE_LOG(LogHarken, Error, TEXT("ActivatePackDirectoryAsync failed: %s"), *Error);
+		else
+		{
+			bSucceeded = ActivateInspectedDirectory(Inspected, Error);
+		}
 	}
 	else
 	{
-		UE_LOG(LogHarken, Log, TEXT("Activated packs from %s."), *Directory);
+		ContentState = EHarkenContentState::Failed;
+	}
+	if (bSucceeded)
+	{
+		UE_LOG(LogHarken, Log, TEXT("Activated packs from %s."), *Inspected.RequestedDirectory);
+	}
+	else
+	{
+		LastError = Error;
+		UE_LOG(LogHarken, Error, TEXT("ActivatePackDirectoryAsync failed: %s"), *Error);
 	}
 	OnContentActivated.Broadcast(bSucceeded, Error);
 }
@@ -857,27 +1188,79 @@ void UHarkenSubsystem::CancelContentActivation()
 	InvalidateActivation();
 	if (ContentState == EHarkenContentState::Loading)
 	{
-		ContentState = EHarkenContentState::None;
+		ContentState = ActiveInitHandle != 0 ? EHarkenContentState::Ready : EHarkenContentState::None;
+		RefreshOutputGate();
 		OnContentActivated.Broadcast(false, TEXT("Content activation was cancelled."));
 	}
 }
 
-bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs, const FString& Directory, FString& OutError)
+bool UHarkenSubsystem::UnloadCanonicalPackSetInternal(FString& OutError)
 {
+	OutError.Reset();
+	if (ActiveInitHandle == 0)
+	{
+		ContentState = EHarkenContentState::None;
+		ResetActiveContentMetadata();
+		RefreshOutputGate();
+		return true;
+	}
+	if (!bCoreInitialized || Native == nullptr)
+	{
+		ContentState = EHarkenContentState::None;
+		ResetActiveContentMetadata();
+		return true;
+	}
+
+	VnCanonicalPackSetUnloadDescV1 Unload{};
+	Unload.structSize = sizeof(Unload);
+	Unload.flags = 0;
+	Unload.expectedInitHandle = ActiveInitHandle;
+	Unload.baseSetRevision = ActiveSetRevision;
+	Unload.unloadRevision = ActiveSetRevision + 1;
+
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->UnloadCanonicalPackSet(&Unload);
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_UnloadCanonicalPackSetV1 failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+
+	ContentState = EHarkenContentState::None;
+	ResetActiveContentMetadata();
+	RefreshOutputGate();
+	return true;
+}
+
+bool UHarkenSubsystem::ActivateInspectedDirectory(const FHarkenInspectedDirectory& Inspected, FString& OutError)
+{
+	if (ActiveInitHandle != 0 && ActiveInitPackStableId != Inspected.InitPackStableId)
+	{
+		if (!UnloadCanonicalPackSetInternal(OutError))
+		{
+			ContentState = EHarkenContentState::Failed;
+			return false;
+		}
+	}
+
 	TArray<VnCanonicalPackSetMemberV2> Members;
 	TArray<VnCanonicalPackSetMemberResultV1> Results;
 	FString Identity;
-	for (const FHarkenPreparedPack& Pack : Packs)
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
 	{
-		Identity += FString::Printf(TEXT("%s%016llx:%s"), Identity.IsEmpty() ? TEXT("") : TEXT(","), static_cast<unsigned long long>(Pack.StableId), *Pack.Digest);
+		Identity += FString::Printf(TEXT("%s%016llx:%s"), Identity.IsEmpty() ? TEXT("") : TEXT(","),
+			static_cast<unsigned long long>(Pack.PackStableId), *Pack.Digest);
 	}
 
 	TArray<TUniquePtr<FHarkenUfsByteSource>> OwnedSources;
 	TArray<VnByteSourceDescV1> SourceDescs;
-	OwnedSources.Reserve(Packs.Num());
-	SourceDescs.Reserve(Packs.Num());
+	OwnedSources.Reserve(Inspected.Packs.Num());
+	SourceDescs.Reserve(Inspected.Packs.Num());
 
-	for (const FHarkenPreparedPack& Pack : Packs)
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
 	{
 		TUniquePtr<FHarkenUfsByteSource> Source = FHarkenUfsByteSource::Open(Pack.VirtualPath, OutError);
 		if (!Source.IsValid())
@@ -903,7 +1286,8 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 		Member.operation = VN_PACK_MEMBER_CONTENT;
 		Member.source.structSize = sizeof(Member.source);
 		Member.source.flags = VN_CANONICAL_PACK_SET_MEMBER_BYTE_SOURCE;
-		Member.source.packStableId = Pack.StableId;
+		Member.source.packStableId = Pack.PackStableId;
+		Member.source.expectedHandle = ActiveInitHandle != 0 ? ActiveMemberHandles.FindRef(Pack.PackStableId) : 0;
 		Member.source.packKind = Pack.bInit ? VN_CANONICAL_PACK_SET_MEMBER_INIT : VN_CANONICAL_PACK_SET_MEMBER_CONTENT;
 		Member.source.providerUserData = &SourceDescs.Last();
 		Members.Add(Member);
@@ -915,7 +1299,9 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 
 	VnCanonicalPackSetActivationDescV2 Activation{};
 	Activation.structSize = sizeof(Activation);
-	Activation.setRevision = 1;
+	Activation.expectedCurrentInitHandle = ActiveInitHandle;
+	Activation.baseSetRevision = ActiveSetRevision;
+	Activation.setRevision = ActiveInitHandle == 0 ? 1 : (ActiveSetRevision + 1);
 	Activation.memberCount = static_cast<uint32>(Members.Num());
 	Activation.memberStructSize = sizeof(VnCanonicalPackSetMemberV2);
 	Activation.members = Members.GetData();
@@ -925,7 +1311,7 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 	VnCanonicalPackSetActivationReportV1 Report{};
 	Report.structSize = sizeof(Report);
 
-	VnResult Activated;
+	VnResult Activated = VN_OK;
 	{
 		FScopeLock Lock(&HarkenCoreLock());
 		Activated = Native->ActivateCanonicalPackSet(&Activation, &Report);
@@ -933,7 +1319,7 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 	if (Activated != VN_OK)
 	{
 		OutError = FString::Printf(TEXT("Activating %d packs from %s failed: %s."),
-			Members.Num(), *Directory, *DescribePackError(Native, Activated));
+			Members.Num(), *Inspected.RequestedDirectory, *DescribePackError(Native, Activated));
 		ContentState = EHarkenContentState::Failed;
 		return false;
 	}
@@ -945,10 +1331,476 @@ bool UHarkenSubsystem::ActivatePreparedPacks(TArray<FHarkenPreparedPack>& Packs,
 	}
 
 	LastError.Reset();
-	ContentDirectory = Directory;
+	ContentDirectory = Inspected.RequestedDirectory;
+	ContentVirtualDirectory = Inspected.VirtualDirectory;
 	ContentIdentity = Identity;
+	ActiveProjectId = Inspected.ProjectId;
+	ActiveInitHandle = Report.initHandle;
+	ActiveInitPackStableId = Inspected.InitPackStableId;
+	ActiveSetRevision = Report.resultSetRevision;
+	ActiveMemberHandles.Empty();
+	for (const VnCanonicalPackSetMemberResultV1& MemberResult : Results)
+	{
+		ActiveMemberHandles.Add(MemberResult.packStableId, MemberResult.handle);
+	}
+	ActivePackContentHashes.Empty();
+	ActiveActionIds.Empty();
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+	{
+		ActivePackContentHashes.Add(Pack.PackStableId, Pack.ContentHash);
+		if (!Pack.bInit && Pack.RootActionId.IsValid())
+		{
+			ActiveActionIds.Add(Pack.RootActionId);
+		}
+	}
+	bPendingUnloadWhenIdle = false;
 	ContentState = EHarkenContentState::Ready;
 	RefreshOutputGate();
+	return true;
+}
+
+bool UHarkenSubsystem::AcquirePackDirectoryLease(const UObject* OwnerContext, const FString& Directory,
+	FHarkenPackLeaseHandle& OutLease, FString& OutError)
+{
+	OutLease.Reset();
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	RunMaintenancePass();
+
+	FString TargetVirtualDirectory;
+	bool bIsContentRelative = false;
+	if (!HarkenFileSource::ResolveContentPath(Directory, TargetVirtualDirectory, bIsContentRelative, OutError))
+	{
+		return false;
+	}
+
+	const bool bAlreadyActiveSameDir = (ContentState == EHarkenContentState::Ready &&
+		ContentVirtualDirectory.Equals(TargetVirtualDirectory, ESearchCase::IgnoreCase));
+	if (!bAlreadyActiveSameDir)
+	{
+		if (!ActivatePackDirectory(Directory, OutError))
+		{
+			return false;
+		}
+	}
+
+	const int64 LeaseId = NextLeaseId++;
+	FTrackedPackLease Lease;
+	Lease.LeaseId = LeaseId;
+	Lease.VirtualDirectory = ContentVirtualDirectory;
+	Lease.OwnerObject = OwnerContext;
+	Lease.OwnerWorld = ResolveOwnerWorld(OwnerContext);
+	Lease.bHasExplicitOwner = (OwnerContext != nullptr);
+	TrackedLeases.Add(LeaseId, MoveTemp(Lease));
+	bContentManagedByLeases = true;
+	bPendingUnloadWhenIdle = false;
+
+	OutLease.Value = LeaseId;
+	OutLease.SessionGeneration = Generation;
+	return true;
+}
+
+bool UHarkenSubsystem::ValidatePackAssetMetadata(const UHarkenPack* Pack, FString& OutError) const
+{
+	OutError.Reset();
+	if (Pack == nullptr)
+	{
+		OutError = TEXT("Harken pack reference is null.");
+		return false;
+	}
+	if (Pack->bStale)
+	{
+		OutError = FString::Printf(TEXT("Harken pack '%s' is marked stale (removed from publication)."), *Pack->GetPathName());
+		return false;
+	}
+	if (!Pack->ProjectId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken pack '%s' has no valid ProjectId."), *Pack->GetPathName());
+		return false;
+	}
+	uint64 PackStableId = 0;
+	if (!Pack->TryGetPackStableId(PackStableId))
+	{
+		OutError = FString::Printf(TEXT("Harken pack '%s' has no valid PackStableId."), *Pack->GetPathName());
+		return false;
+	}
+	if (Pack->PublicationDirectory.TrimStartAndEnd().IsEmpty())
+	{
+		OutError = FString::Printf(TEXT("Harken pack '%s' has no PublicationDirectory."), *Pack->GetPathName());
+		return false;
+	}
+	if (Native != nullptr && Pack->PackMetadataVersion > 0)
+	{
+		const uint32 Version = static_cast<uint32>(Pack->PackMetadataVersion);
+		if (Version < Native->PackFormatOldest || Version > Native->PackFormatNewest)
+		{
+			OutError = FString::Printf(
+				TEXT("Harken pack '%s' uses incompatible packMetadataVersion %u; runtime supports %u..%u."),
+				*Pack->GetPathName(), Version, Native->PackFormatOldest, Native->PackFormatNewest);
+			return false;
+		}
+	}
+	for (const TSoftObjectPtr<UHarkenPack>& DepPtr : Pack->Dependencies)
+	{
+		if (DepPtr.IsNull())
+		{
+			continue;
+		}
+		const UHarkenPack* Dep = DepPtr.LoadSynchronous();
+		if (Dep == nullptr)
+		{
+			OutError = FString::Printf(TEXT("Harken pack '%s' references missing dependency '%s'."),
+				*Pack->GetPathName(), *DepPtr.ToString());
+			return false;
+		}
+		if (Dep->bStale)
+		{
+			OutError = FString::Printf(TEXT("Harken pack '%s' depends on stale pack '%s'."),
+				*Pack->GetPathName(), *Dep->GetPathName());
+			return false;
+		}
+		if (Dep->ProjectId != Pack->ProjectId)
+		{
+			OutError = FString::Printf(TEXT("Harken pack '%s' depends on pack '%s' from a different project."),
+				*Pack->GetPathName(), *Dep->GetPathName());
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::AcquirePackAssetLease(const UObject* OwnerContext, const UHarkenPack* Pack,
+	FHarkenPackLeaseHandle& OutLease, FString& OutError)
+{
+	OutLease.Reset();
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (!ValidatePackAssetMetadata(Pack, OutError))
+	{
+		return false;
+	}
+	if (!AcquirePackDirectoryLease(OwnerContext, Pack->PublicationDirectory, OutLease, OutError))
+	{
+		return false;
+	}
+	if (!ValidatePackAsset(Pack, OutError))
+	{
+		FString ReleaseErr;
+		ReleasePackLease(OutLease, ReleaseErr);
+		OutLease.Reset();
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::AcquireActionPackLease(const UObject* OwnerContext, const UHarkenAction* Action,
+	FHarkenPackLeaseHandle& OutLease, FString& OutError)
+{
+	OutLease.Reset();
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (Action == nullptr)
+	{
+		OutError = TEXT("Harken Action reference is null.");
+		return false;
+	}
+	if (Action->bStale)
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' is marked stale (removed from publication)."), *Action->GetPathName());
+		return false;
+	}
+
+	const UHarkenPack* OwningPack = Action->OwningPack.IsNull() ? nullptr : Action->OwningPack.LoadSynchronous();
+	if (!Action->OwningPack.IsNull() && OwningPack == nullptr)
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' references missing owning pack '%s'."),
+			*Action->GetPathName(), *Action->OwningPack.ToString());
+		return false;
+	}
+
+	if (OwningPack != nullptr)
+	{
+		if (!AcquirePackAssetLease(OwnerContext, OwningPack, OutLease, OutError))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		if (Action->PublicationDirectory.TrimStartAndEnd().IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Harken Action '%s' has neither OwningPack nor PublicationDirectory."), *Action->GetPathName());
+			return false;
+		}
+		if (!AcquirePackDirectoryLease(OwnerContext, Action->PublicationDirectory, OutLease, OutError))
+		{
+			return false;
+		}
+	}
+
+	if (!ValidateActionAsset(Action, OutError))
+	{
+		FString ReleaseErr;
+		ReleasePackLease(OutLease, ReleaseErr);
+		OutLease.Reset();
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::ReleasePackLease(const FHarkenPackLeaseHandle& Lease, FString& OutError)
+{
+	OutError.Reset();
+	if (!Lease.IsValid() || Lease.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Pack lease handle is invalid or belongs to an earlier session.");
+		return false;
+	}
+	if (TrackedLeases.Remove(Lease.Value) == 0)
+	{
+		OutError = TEXT("Pack lease handle is unknown or already released.");
+		return false;
+	}
+	ReapAutoFirings();
+	if (TrackedLeases.IsEmpty() && bContentManagedByLeases)
+	{
+		if (!HasLiveFirings())
+		{
+			return UnloadCanonicalPackSetInternal(OutError);
+		}
+		bPendingUnloadWhenIdle = true;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::UnloadContentIfUnused(FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	ReapAutoFirings();
+	CleanupStaleOwners();
+	if (ActiveInitHandle == 0)
+	{
+		ContentState = EHarkenContentState::None;
+		RefreshOutputGate();
+		return true;
+	}
+	if (!TrackedLeases.IsEmpty() || HasLiveFirings())
+	{
+		OutError = FString::Printf(
+			TEXT("Cannot unload Harken content while %d lease(s) or live firings are still active."),
+			TrackedLeases.Num());
+		return false;
+	}
+	return UnloadCanonicalPackSetInternal(OutError);
+}
+
+bool UHarkenSubsystem::ValidatePackAsset(const UHarkenPack* Pack, FString& OutError) const
+{
+	if (!ValidatePackAssetMetadata(Pack, OutError))
+	{
+		return false;
+	}
+	if (!RequireContent(OutError))
+	{
+		return false;
+	}
+	if (Pack->ProjectId != ActiveProjectId)
+	{
+		OutError = FString::Printf(TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
+			*Pack->GetPathName(), *Pack->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
+		return false;
+	}
+	uint64 PackStableId = 0;
+	Pack->TryGetPackStableId(PackStableId);
+	const uint64* LoadedHash = ActivePackContentHashes.Find(PackStableId);
+	if (LoadedHash == nullptr)
+	{
+		OutError = FString::Printf(TEXT("Pack '%s' (%s) is not loaded in the active pack set."),
+			*Pack->GetPathName(), *Pack->PackStableIdHex);
+		return false;
+	}
+	if (!Pack->ContentHashHex.IsEmpty())
+	{
+		uint64 AssetHash = 0;
+		if (!Pack->TryGetContentHash(AssetHash) || AssetHash != *LoadedHash)
+		{
+			OutError = FString::Printf(TEXT("Content generation mismatch for pack '%s': asset hash %s does not match loaded pack %s."),
+				*Pack->GetPathName(), *Pack->ContentHashHex, *UHarkenPack::FormatHex64(*LoadedHash));
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::ValidateActionAsset(const UHarkenAction* Action, FString& OutError) const
+{
+	OutError.Reset();
+	if (Action == nullptr)
+	{
+		OutError = TEXT("Harken Action reference is null.");
+		return false;
+	}
+	if (Action->bStale)
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' is marked stale (removed from publication)."), *Action->GetPathName());
+		return false;
+	}
+	if (!Action->ActionId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' has no valid ActionId."), *Action->GetPathName());
+		return false;
+	}
+	if (!Action->ProjectId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' has no valid ProjectId."), *Action->GetPathName());
+		return false;
+	}
+	if (Native != nullptr && Action->PackMetadataVersion > 0)
+	{
+		const uint32 Version = static_cast<uint32>(Action->PackMetadataVersion);
+		if (Version < Native->PackFormatOldest || Version > Native->PackFormatNewest)
+		{
+			OutError = FString::Printf(
+				TEXT("Harken Action '%s' uses incompatible packMetadataVersion %u; runtime supports %u..%u."),
+				*Action->GetPathName(), Version, Native->PackFormatOldest, Native->PackFormatNewest);
+			return false;
+		}
+	}
+	if (!RequireContent(OutError))
+	{
+		return false;
+	}
+	if (Action->ProjectId != ActiveProjectId)
+	{
+		OutError = FString::Printf(TEXT("Project mismatch for Action '%s': asset project %s does not match active project %s."),
+			*Action->GetPathName(), *Action->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
+		return false;
+	}
+	if (!Action->OwningPack.IsNull())
+	{
+		const UHarkenPack* OwningPack = Action->OwningPack.LoadSynchronous();
+		if (OwningPack == nullptr)
+		{
+			OutError = FString::Printf(TEXT("Harken Action '%s' references missing owning pack '%s'."),
+				*Action->GetPathName(), *Action->OwningPack.ToString());
+			return false;
+		}
+		if (!ValidatePackAsset(OwningPack, OutError))
+		{
+			return false;
+		}
+	}
+	if (!ActiveActionIds.Contains(Action->ActionId))
+	{
+		OutError = FString::Printf(TEXT("Harken Action '%s' (%s) is not present in the active pack set."),
+			*Action->GetPathName(), *Action->ActionId.ToCanonicalString());
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::ValidateVariableAsset(const UHarkenVariable* Variable, FString& OutError) const
+{
+	OutError.Reset();
+	if (Variable == nullptr)
+	{
+		OutError = TEXT("Harken Variable reference is null.");
+		return false;
+	}
+	if (Variable->bStale)
+	{
+		OutError = FString::Printf(TEXT("Harken Variable '%s' is marked stale (removed from publication)."), *Variable->GetPathName());
+		return false;
+	}
+	if (!Variable->VariableId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken Variable '%s' has no valid VariableId."), *Variable->GetPathName());
+		return false;
+	}
+	if (!Variable->ProjectId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken Variable '%s' has no valid ProjectId."), *Variable->GetPathName());
+		return false;
+	}
+	if (Native != nullptr && Variable->PackMetadataVersion > 0)
+	{
+		const uint32 Version = static_cast<uint32>(Variable->PackMetadataVersion);
+		if (Version < Native->PackFormatOldest || Version > Native->PackFormatNewest)
+		{
+			OutError = FString::Printf(
+				TEXT("Harken Variable '%s' uses incompatible packMetadataVersion %u; runtime supports %u..%u."),
+				*Variable->GetPathName(), Version, Native->PackFormatOldest, Native->PackFormatNewest);
+			return false;
+		}
+	}
+	if (!RequireContent(OutError))
+	{
+		return false;
+	}
+	if (Variable->ProjectId != ActiveProjectId)
+	{
+		OutError = FString::Printf(TEXT("Project mismatch for Variable '%s': asset project %s does not match active project %s."),
+			*Variable->GetPathName(), *Variable->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
+		return false;
+	}
+	if (!Variable->OwningPack.IsNull())
+	{
+		const UHarkenPack* OwningPack = Variable->OwningPack.LoadSynchronous();
+		if (OwningPack == nullptr)
+		{
+			OutError = FString::Printf(TEXT("Harken Variable '%s' references missing owning pack '%s'."),
+				*Variable->GetPathName(), *Variable->OwningPack.ToString());
+			return false;
+		}
+		if (!ValidatePackAsset(OwningPack, OutError))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::ValidateBusAsset(const UHarkenBus* Bus, FString& OutError) const
+{
+	OutError.Reset();
+	if (Bus == nullptr)
+	{
+		OutError = TEXT("Harken Bus reference is null.");
+		return false;
+	}
+	if (Bus->bStale)
+	{
+		OutError = FString::Printf(TEXT("Harken Bus '%s' is marked stale (removed from publication)."), *Bus->GetPathName());
+		return false;
+	}
+	if (!Bus->BusId.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Harken Bus '%s' has no valid BusId."), *Bus->GetPathName());
+		return false;
+	}
+	if (!RequireContent(OutError))
+	{
+		return false;
+	}
+	if (!Bus->bIsMasterBus && Bus->ProjectId.IsValid() && Bus->ProjectId != ActiveProjectId)
+	{
+		OutError = FString::Printf(TEXT("Project mismatch for Bus '%s': asset project %s does not match active project %s."),
+			*Bus->GetPathName(), *Bus->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
+		return false;
+	}
 	return true;
 }
 
@@ -961,7 +1813,7 @@ bool UHarkenSubsystem::RegisterStreamMedia(const FString& SoundId, const FString
 	}
 
 	VnSoundId ParsedSoundId{};
-	if (!ParseObjectId(SoundId, ParsedSoundId))
+	if (!ParseNativeObjectId(SoundId, ParsedSoundId))
 	{
 		OutError = FString::Printf(TEXT("'%s' is not a valid stream Sound identity."), *SoundId);
 		return false;
@@ -1085,7 +1937,7 @@ bool UHarkenSubsystem::UnregisterStreamMedia(const FString& SoundId, FString& Ou
 	}
 
 	VnSoundId ParsedSoundId{};
-	if (!ParseObjectId(SoundId, ParsedSoundId))
+	if (!ParseNativeObjectId(SoundId, ParsedSoundId))
 	{
 		OutError = FString::Printf(TEXT("'%s' is not a valid stream Sound identity."), *SoundId);
 		return false;
@@ -1105,11 +1957,75 @@ bool UHarkenSubsystem::UnregisterStreamMedia(const FString& SoundId, FString& Ou
 	return true;
 }
 
+bool UHarkenSubsystem::ResolveEmitterHandle(const FHarkenEmitterHandle& Emitter, bool bAllowEmpty,
+	uint64& OutNativeEmitter, FString& OutError) const
+{
+	OutNativeEmitter = 0;
+	if (!Emitter.IsValid())
+	{
+		if (bAllowEmpty && Emitter.Value == 0 && Emitter.SessionGeneration == 0)
+		{
+			return true;
+		}
+		OutError = TEXT("Emitter handle is invalid.");
+		return false;
+	}
+	if (Emitter.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Emitter handle belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeHandle = static_cast<uint64>(Emitter.Value);
+	if (!TrackedEmitters.Contains(NativeHandle))
+	{
+		OutError = TEXT("Emitter handle is unknown or already destroyed.");
+		return false;
+	}
+	OutNativeEmitter = NativeHandle;
+	return true;
+}
+
+bool UHarkenSubsystem::PostActionCore(const FString& ActionId, uint64 NativeEmitter,
+	uint64& OutNativeFiring, FString& OutError)
+{
+	OutError.Reset();
+	OutNativeFiring = 0;
+	if (!RequireRunning(OutError) || !RequireContent(OutError))
+	{
+		return false;
+	}
+	VnPostActionDesc Desc{};
+	Desc.structSize = sizeof(Desc);
+	if (!ParseNativeObjectId(ActionId, Desc.actionId))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not an Action identity."), *ActionId);
+		return false;
+	}
+	Desc.emitter = NativeEmitter;
+	VnActionFiringHandle Firing = 0;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		const VnResult Posted = Native->PostAction(&Desc, &Firing);
+		if (Posted != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_PostAction failed with %d."), static_cast<int32>(Posted));
+			return false;
+		}
+	}
+	OutNativeFiring = Firing;
+	return true;
+}
+
 bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 {
-	const bool bSucceeded = PostActionInternal(ActionId, OutError);
+	uint64 Firing = 0;
+	const bool bSucceeded = PostActionCore(ActionId, 0, Firing, OutError);
 	if (bSucceeded)
 	{
+		if (Firing != 0)
+		{
+			AutoReapFirings.Add(Firing);
+		}
 		UE_LOG(LogHarken, Log, TEXT("Posted Action %s."), *ActionId);
 	}
 	else
@@ -1124,29 +2040,548 @@ bool UHarkenSubsystem::PostAction(const FString& ActionId, FString& OutError)
 	return bSucceeded;
 }
 
-bool UHarkenSubsystem::PostActionInternal(const FString& ActionId, FString& OutError)
+bool UHarkenSubsystem::PostActionAsset(const UHarkenAction* Action, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateActionAsset(Action, OutError))
+	{
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+		{
+			LastError = OutError;
+		}
+		UE_LOG(LogHarken, Error, TEXT("PostActionAsset failed: %s"), *OutError);
+		return false;
+	}
+	return PostAction(Action->ActionId.ToCanonicalString(), OutError);
+}
+
+bool UHarkenSubsystem::PostActionWithHandle(const UHarkenAction* Action, const FHarkenEmitterHandle& Emitter,
+	const UObject* OwnerContext, FHarkenFiringHandle& OutHandle, FString& OutError)
+{
+	OutHandle.Reset();
+	if (!RequireRunning(OutError) || !ValidateActionAsset(Action, OutError))
+	{
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+		{
+			LastError = OutError;
+		}
+		UE_LOG(LogHarken, Error, TEXT("PostActionWithHandle failed: %s"), *OutError);
+		return false;
+	}
+	return PostActionByIdWithHandle(Action->ActionId.ToCanonicalString(), Emitter, OwnerContext, OutHandle, OutError);
+}
+
+bool UHarkenSubsystem::PostActionByIdWithHandle(const FString& ActionId, const FHarkenEmitterHandle& Emitter,
+	const UObject* OwnerContext, FHarkenFiringHandle& OutHandle, FString& OutError)
+{
+	OutHandle.Reset();
+	uint64 NativeEmitter = 0;
+	if (!RequireRunning(OutError) || !RequireContent(OutError) ||
+		!ResolveEmitterHandle(Emitter, true, NativeEmitter, OutError))
+	{
+		return false;
+	}
+
+	uint64 Firing = 0;
+	if (!PostActionCore(ActionId, NativeEmitter, Firing, OutError))
+	{
+		if (State != EHarkenSessionState::Failed && ContentState != EHarkenContentState::Failed)
+		{
+			LastError = OutError;
+		}
+		UE_LOG(LogHarken, Error, TEXT("PostActionByIdWithHandle failed: %s"), *OutError);
+		return false;
+	}
+
+	if (Firing != 0)
+	{
+		FTrackedFiring Entry;
+		Entry.NativeHandle = Firing;
+		Entry.OwnerObject = OwnerContext;
+		Entry.OwnerWorld = ResolveOwnerWorld(OwnerContext);
+		Entry.bHasExplicitOwner = (OwnerContext != nullptr);
+		TrackedFirings.Add(Firing, MoveTemp(Entry));
+		OutHandle.Value = static_cast<int64>(Firing);
+		OutHandle.SessionGeneration = Generation;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::StopActionFiring(const FHarkenFiringHandle& Handle, int32 FadeMs, FString& OutError)
 {
 	OutError.Reset();
-	if (!RequireRunning(OutError) || !RequireContent(OutError))
+	if (!RequireRunning(OutError))
 	{
 		return false;
 	}
-	VnPostActionDesc Desc{};
-	Desc.structSize = sizeof(Desc);
-	if (!ParseObjectId(ActionId, Desc.actionId))
+	if (!Handle.IsValid() || Handle.SessionGeneration != Generation)
 	{
-		OutError = FString::Printf(TEXT("'%s' is not an Action identity."), *ActionId);
+		OutError = TEXT("Action firing handle is invalid or belongs to an earlier session.");
 		return false;
 	}
-	VnActionFiringHandle Firing = 0;
-	FScopeLock Lock(&HarkenCoreLock());
-	const VnResult Posted = Native->PostAction(&Desc, &Firing);
-	if (Posted != VN_OK)
+	const uint64 NativeHandle = static_cast<uint64>(Handle.Value);
+	if (!TrackedFirings.Contains(NativeHandle))
 	{
-		OutError = FString::Printf(TEXT("Vn_PostAction failed with %d."), static_cast<int32>(Posted));
+		OutError = TEXT("Action firing handle is unknown or already released.");
+		return false;
+	}
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->StopActionFiring(NativeHandle, static_cast<uint32>(FMath::Max(FadeMs, 0)));
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_StopActionFiring failed with %d."), static_cast<int32>(Result));
 		return false;
 	}
 	return true;
+}
+
+bool UHarkenSubsystem::QueryActionFiring(const FHarkenFiringHandle& Handle, FHarkenFiringInfo& OutInfo, FString& OutError)
+{
+	OutError.Reset();
+	OutInfo = FHarkenFiringInfo();
+	if (!bCoreInitialized || Native == nullptr)
+	{
+		OutError = TEXT("The Harken session is not initialized.");
+		return false;
+	}
+	if (!Handle.IsValid() || Handle.SessionGeneration != Generation)
+	{
+		OutInfo.State = EHarkenFiringState::Released;
+		OutError = TEXT("Action firing handle is invalid or belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeHandle = static_cast<uint64>(Handle.Value);
+	if (!TrackedFirings.Contains(NativeHandle))
+	{
+		OutInfo.State = EHarkenFiringState::Released;
+		OutError = TEXT("Action firing handle is unknown or already released.");
+		return false;
+	}
+
+	VnActionFiringInfo Info{};
+	Info.structSize = sizeof(Info);
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->QueryActionFiring(NativeHandle, &Info);
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_QueryActionFiring failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+
+	OutInfo.State = ToFiringState(Info.state);
+	OutInfo.Outcome = ToFiringOutcome(Info.outcome);
+	OutInfo.TerminalReason = ToTerminalReason(Info.terminalReason);
+	OutInfo.ActionId = FHarkenObjectId::FromParts(Info.actionId.high, Info.actionId.low);
+	OutInfo.LivePlayableCount = static_cast<int32>(Info.livePlayableCount);
+	OutInfo.DirectStepCount = static_cast<int32>(Info.directStepCount);
+	OutInfo.DirectStepTerminalCount = static_cast<int32>(Info.directStepTerminalCount);
+	OutInfo.ChildFiringCount = static_cast<int32>(Info.childFiringCount);
+	return true;
+}
+
+bool UHarkenSubsystem::IsActionFiringActive(const FHarkenFiringHandle& Handle) const
+{
+	if (!bCoreInitialized || Native == nullptr || !Handle.IsValid() || Handle.SessionGeneration != Generation)
+	{
+		return false;
+	}
+	const uint64 NativeHandle = static_cast<uint64>(Handle.Value);
+	if (!TrackedFirings.Contains(NativeHandle))
+	{
+		return false;
+	}
+	VnActionFiringInfo Info{};
+	Info.structSize = sizeof(Info);
+	FScopeLock Lock(&HarkenCoreLock());
+	return Native->QueryActionFiring(NativeHandle, &Info) == VN_OK &&
+		Info.state != VN_ACTION_FIRING_TERMINAL_RETAINED;
+}
+
+bool UHarkenSubsystem::ReleaseActionFiring(const FHarkenFiringHandle& Handle, FString& OutError)
+{
+	OutError.Reset();
+	if (!Handle.IsValid() || Handle.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Action firing handle is invalid or belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeHandle = static_cast<uint64>(Handle.Value);
+	if (TrackedFirings.Remove(NativeHandle) == 0)
+	{
+		OutError = TEXT("Action firing handle is unknown or already released.");
+		return false;
+	}
+
+	// Release any seek tickets still attached to this firing handle.
+	TArray<uint64> OrphanTickets;
+	for (const TPair<uint64, FTrackedSeekTicket>& Pair : TrackedSeekTickets)
+	{
+		if (Pair.Value.ParentFiringHandle == NativeHandle)
+		{
+			OrphanTickets.Add(Pair.Key);
+		}
+	}
+
+	VnResult Result = VN_OK;
+	if (bCoreInitialized && Native != nullptr)
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		for (const uint64 Ticket : OrphanTickets)
+		{
+			Native->ReleaseActionSeek(Ticket);
+			TrackedSeekTickets.Remove(Ticket);
+		}
+		Result = Native->ReleaseActionFiring(NativeHandle);
+	}
+	else
+	{
+		for (const uint64 Ticket : OrphanTickets)
+		{
+			TrackedSeekTickets.Remove(Ticket);
+		}
+	}
+
+	if (Result == VN_IN_USE)
+	{
+		// Firing is still active or fading out; defer native release until Core marks it TerminalRetained.
+		AutoReapFirings.AddUnique(NativeHandle);
+	}
+	else if (Result != VN_OK && Result != VN_STALE_HANDLE)
+	{
+		OutError = FString::Printf(TEXT("Vn_ReleaseActionFiring failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+
+	if (bPendingUnloadWhenIdle && TrackedLeases.IsEmpty() && !HasLiveFirings())
+	{
+		FString UnloadError;
+		UnloadCanonicalPackSetInternal(UnloadError);
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SeekActionFiring(const FHarkenFiringHandle& Handle, double PositionMs,
+	EHarkenSeekMode Mode, FHarkenSeekTicket& OutTicket, FString& OutError)
+{
+	OutTicket.Reset();
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (!Handle.IsValid() || Handle.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Action firing handle is invalid or belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeHandle = static_cast<uint64>(Handle.Value);
+	const FTrackedFiring* Tracked = TrackedFirings.Find(NativeHandle);
+	if (Tracked == nullptr)
+	{
+		OutError = TEXT("Action firing handle is unknown or already released.");
+		return false;
+	}
+
+	VnActionSeekDescV1 Desc{};
+	Desc.structSize = sizeof(Desc);
+	Desc.firing = NativeHandle;
+	Desc.positionMs = PositionMs;
+	Desc.mode = (Mode == EHarkenSeekMode::Relative) ? VN_ACTION_SEEK_RELATIVE : VN_ACTION_SEEK_ABSOLUTE;
+
+	VnActionSeekTicket Ticket = 0;
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->SeekActionFiring(&Desc, &Ticket);
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SeekActionFiring failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+
+	FTrackedSeekTicket Entry;
+	Entry.NativeTicket = Ticket;
+	Entry.ParentFiringHandle = NativeHandle;
+	Entry.OwnerObject = Tracked->OwnerObject;
+	Entry.OwnerWorld = Tracked->OwnerWorld;
+	Entry.bHasExplicitOwner = Tracked->bHasExplicitOwner;
+	TrackedSeekTickets.Add(Ticket, MoveTemp(Entry));
+
+	OutTicket.Value = static_cast<int64>(Ticket);
+	OutTicket.SessionGeneration = Generation;
+	return true;
+}
+
+bool UHarkenSubsystem::QueryActionSeek(const FHarkenSeekTicket& Ticket, FHarkenSeekInfo& OutInfo, FString& OutError)
+{
+	OutError.Reset();
+	OutInfo = FHarkenSeekInfo();
+	if (!bCoreInitialized || Native == nullptr)
+	{
+		OutError = TEXT("The Harken session is not initialized.");
+		return false;
+	}
+	if (!Ticket.IsValid() || Ticket.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Seek ticket is invalid or belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeTicket = static_cast<uint64>(Ticket.Value);
+	if (!TrackedSeekTickets.Contains(NativeTicket))
+	{
+		OutError = TEXT("Seek ticket is unknown or already released.");
+		return false;
+	}
+
+	VnActionSeekInfoV1 Info{};
+	Info.structSize = sizeof(Info);
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->QueryActionSeek(NativeTicket, &Info);
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_QueryActionSeek failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+
+	OutInfo.State = ToSeekState(Info.state);
+	OutInfo.ResultCode = static_cast<int32>(Info.result);
+	OutInfo.TargetCount = static_cast<int32>(Info.targetCount);
+	OutInfo.AppliedCount = static_cast<int32>(Info.appliedCount);
+	OutInfo.CancelledCount = static_cast<int32>(Info.cancelledCount);
+	OutInfo.MinimumAppliedSourceFrame = static_cast<int64>(Info.minimumAppliedSourceFrame);
+	OutInfo.MaximumAppliedSourceFrame = static_cast<int64>(Info.maximumAppliedSourceFrame);
+	return true;
+}
+
+bool UHarkenSubsystem::ReleaseActionSeek(const FHarkenSeekTicket& Ticket, FString& OutError)
+{
+	OutError.Reset();
+	if (!Ticket.IsValid() || Ticket.SessionGeneration != Generation)
+	{
+		OutError = TEXT("Seek ticket is invalid or belongs to an earlier session.");
+		return false;
+	}
+	const uint64 NativeTicket = static_cast<uint64>(Ticket.Value);
+	if (TrackedSeekTickets.Remove(NativeTicket) == 0)
+	{
+		OutError = TEXT("Seek ticket is unknown or already released.");
+		return false;
+	}
+	if (bCoreInitialized && Native != nullptr)
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		const VnResult Result = Native->ReleaseActionSeek(NativeTicket);
+		if (Result != VN_OK && Result != VN_STALE_HANDLE)
+		{
+			OutError = FString::Printf(TEXT("Vn_ReleaseActionSeek failed with %d."), static_cast<int32>(Result));
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::StopAll(int32 FadeMs, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->StopAll(static_cast<uint32>(FMath::Max(FadeMs, 0)));
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_StopAll failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::CreateEmitter(const UObject* OwnerContext, const FTransform& InitialTransform,
+	float DistanceScale, FHarkenEmitterHandle& OutHandle, FString& OutError)
+{
+	OutHandle.Reset();
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (!FMath::IsFinite(DistanceScale) || DistanceScale <= 0.0f)
+	{
+		OutError = TEXT("Emitter DistanceScale must be positive and finite.");
+		return false;
+	}
+
+	FVector3f HkPos = FVector3f::ZeroVector;
+	FVector3f HkForward = FVector3f(0.0f, 0.0f, -1.0f);
+	FVector3f HkUp = FVector3f(0.0f, 1.0f, 0.0f);
+	if (!HarkenSpatial::UnrealTransformToHarkenBasis(InitialTransform, HkPos, HkForward, HkUp))
+	{
+		OutError = TEXT("Emitter initial transform contains non-finite values.");
+		return false;
+	}
+
+	VnEmitterHandle NativeHandle = 0;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		const VnResult Created = Native->CreateEmitter(&NativeHandle);
+		if (Created != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Vn_CreateEmitter failed with %d."), static_cast<int32>(Created));
+			return false;
+		}
+		const VnResult PosRes = Native->SetEmitterPosition(NativeHandle, ToVnVec3(HkPos));
+		const VnResult OrientRes = Native->SetEmitterOrientation(NativeHandle, ToVnVec3(HkForward));
+		const VnResult ScaleRes = Native->SetEmitterDistanceScale(NativeHandle, DistanceScale);
+		if (PosRes != VN_OK || OrientRes != VN_OK || ScaleRes != VN_OK)
+		{
+			Native->DestroyEmitter(NativeHandle);
+			OutError = FString::Printf(TEXT("Failed to initialize emitter transform/scale (pos=%d, orient=%d, scale=%d)."),
+				static_cast<int32>(PosRes), static_cast<int32>(OrientRes), static_cast<int32>(ScaleRes));
+			return false;
+		}
+	}
+
+	FTrackedEmitter Entry;
+	Entry.NativeHandle = NativeHandle;
+	Entry.OwnerObject = OwnerContext;
+	Entry.OwnerWorld = ResolveOwnerWorld(OwnerContext);
+	Entry.bHasExplicitOwner = (OwnerContext != nullptr);
+	TrackedEmitters.Add(NativeHandle, MoveTemp(Entry));
+
+	OutHandle.Value = static_cast<int64>(NativeHandle);
+	OutHandle.SessionGeneration = Generation;
+	return true;
+}
+
+bool UHarkenSubsystem::DestroyEmitter(const FHarkenEmitterHandle& Handle, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeHandle = 0;
+	if (!ResolveEmitterHandle(Handle, false, NativeHandle, OutError))
+	{
+		return false;
+	}
+	TrackedEmitters.Remove(NativeHandle);
+	if (bCoreInitialized && Native != nullptr)
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		const VnResult Result = Native->DestroyEmitter(NativeHandle);
+		if (Result != VN_OK && Result != VN_STALE_HANDLE)
+		{
+			OutError = FString::Printf(TEXT("Vn_DestroyEmitter failed with %d."), static_cast<int32>(Result));
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::StopEmitter(const FHarkenEmitterHandle& Handle, int32 FadeMs, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeHandle = 0;
+	if (!RequireRunning(OutError) || !ResolveEmitterHandle(Handle, false, NativeHandle, OutError))
+	{
+		return false;
+	}
+	VnResult Result = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Result = Native->StopEmitter(NativeHandle, static_cast<uint32>(FMath::Max(FadeMs, 0)));
+	}
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_StopEmitter failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SetEmitterTransform(const FHarkenEmitterHandle& Handle, const FTransform& Transform, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeHandle = 0;
+	if (!RequireRunning(OutError) || !ResolveEmitterHandle(Handle, false, NativeHandle, OutError))
+	{
+		return false;
+	}
+
+	FVector3f HkPos = FVector3f::ZeroVector;
+	FVector3f HkForward = FVector3f(0.0f, 0.0f, -1.0f);
+	FVector3f HkUp = FVector3f(0.0f, 1.0f, 0.0f);
+	if (!HarkenSpatial::UnrealTransformToHarkenBasis(Transform, HkPos, HkForward, HkUp))
+	{
+		OutError = TEXT("Emitter transform contains non-finite values.");
+		return false;
+	}
+
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult PosRes = Native->SetEmitterPosition(NativeHandle, ToVnVec3(HkPos));
+	if (PosRes != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetEmitterPosition failed with %d."), static_cast<int32>(PosRes));
+		return false;
+	}
+	const VnResult OrientRes = Native->SetEmitterOrientation(NativeHandle, ToVnVec3(HkForward));
+	if (OrientRes != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetEmitterOrientation failed with %d."), static_cast<int32>(OrientRes));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SetEmitterDistanceScale(const FHarkenEmitterHandle& Handle, float Scale, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeHandle = 0;
+	if (!RequireRunning(OutError) || !ResolveEmitterHandle(Handle, false, NativeHandle, OutError))
+	{
+		return false;
+	}
+	if (!FMath::IsFinite(Scale) || Scale <= 0.0f)
+	{
+		OutError = TEXT("Emitter DistanceScale must be positive and finite.");
+		return false;
+	}
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult Result = Native->SetEmitterDistanceScale(NativeHandle, Scale);
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetEmitterDistanceScale failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::ResolveLabelId(const UHarkenVariable* Variable, const FString& LabelNameOrId,
+	FHarkenObjectId& OutLabelId, FString& OutError) const
+{
+	OutLabelId = FHarkenObjectId();
+	if (Variable != nullptr && Variable->FindLabelIdByName(LabelNameOrId, OutLabelId))
+	{
+		return true;
+	}
+	FHarkenObjectId Parsed(LabelNameOrId);
+	if (Parsed.IsValid())
+	{
+		OutLabelId = Parsed;
+		return true;
+	}
+	OutError = FString::Printf(TEXT("'%s' is neither a known label name nor a valid label identity."), *LabelNameOrId);
+	return false;
 }
 
 bool UHarkenSubsystem::SetVariableValue(const FString& VariableId, float Value, FString& OutError)
@@ -1157,7 +2592,7 @@ bool UHarkenSubsystem::SetVariableValue(const FString& VariableId, float Value, 
 	{
 		return false;
 	}
-	if (!ParseObjectId(VariableId, Variable))
+	if (!ParseNativeObjectId(VariableId, Variable))
 	{
 		OutError = FString::Printf(TEXT("'%s' is not a Variable identity."), *VariableId);
 		return false;
@@ -1183,7 +2618,7 @@ bool UHarkenSubsystem::SetVariableLabel(const FString& VariableId, const FString
 	{
 		return false;
 	}
-	if (!ParseObjectId(VariableId, Variable) || !ParseObjectId(LabelId, Label))
+	if (!ParseNativeObjectId(VariableId, Variable) || !ParseNativeObjectId(LabelId, Label))
 	{
 		OutError = TEXT("The Variable or label identity is not a valid id.");
 		return false;
@@ -1200,6 +2635,226 @@ bool UHarkenSubsystem::SetVariableLabel(const FString& VariableId, const FString
 	return true;
 }
 
+bool UHarkenSubsystem::SetVariableAssetValue(const UHarkenVariable* Variable, float Value, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateVariableAsset(Variable, OutError))
+	{
+		return false;
+	}
+	return SetVariableValue(Variable->VariableId.ToCanonicalString(), Value, OutError);
+}
+
+bool UHarkenSubsystem::SetVariableAssetLabel(const UHarkenVariable* Variable, const FString& LabelNameOrId, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateVariableAsset(Variable, OutError))
+	{
+		return false;
+	}
+	FHarkenObjectId LabelId;
+	if (!ResolveLabelId(Variable, LabelNameOrId, LabelId, OutError))
+	{
+		return false;
+	}
+	return SetVariableLabel(Variable->VariableId.ToCanonicalString(), LabelId.ToCanonicalString(), OutError);
+}
+
+bool UHarkenSubsystem::SetEmitterVariableValue(const FHarkenEmitterHandle& Emitter, const UHarkenVariable* Variable,
+	float Value, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateVariableAsset(Variable, OutError))
+	{
+		return false;
+	}
+	return SetEmitterVariableValueById(Emitter, Variable->VariableId.ToCanonicalString(), Value, OutError);
+}
+
+bool UHarkenSubsystem::SetEmitterVariableValueById(const FHarkenEmitterHandle& Emitter, const FString& VariableId,
+	float Value, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeEmitter = 0;
+	if (!RequireRunning(OutError) || !RequireContent(OutError) ||
+		!ResolveEmitterHandle(Emitter, false, NativeEmitter, OutError))
+	{
+		return false;
+	}
+	VnObjectId Variable{};
+	if (!ParseNativeObjectId(VariableId, Variable))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a Variable identity."), *VariableId);
+		return false;
+	}
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult Written = Native->SetEmitterValue(NativeEmitter, Variable, Value);
+	if (Written != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetEmitterValue failed with %d."), static_cast<int32>(Written));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SetEmitterVariableLabel(const FHarkenEmitterHandle& Emitter, const UHarkenVariable* Variable,
+	const FString& LabelNameOrId, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateVariableAsset(Variable, OutError))
+	{
+		return false;
+	}
+	FHarkenObjectId LabelId;
+	if (!ResolveLabelId(Variable, LabelNameOrId, LabelId, OutError))
+	{
+		return false;
+	}
+	return SetEmitterVariableLabelById(Emitter, Variable->VariableId.ToCanonicalString(), LabelId.ToCanonicalString(), OutError);
+}
+
+bool UHarkenSubsystem::SetEmitterVariableLabelById(const FHarkenEmitterHandle& Emitter, const FString& VariableId,
+	const FString& LabelId, FString& OutError)
+{
+	OutError.Reset();
+	uint64 NativeEmitter = 0;
+	if (!RequireRunning(OutError) || !RequireContent(OutError) ||
+		!ResolveEmitterHandle(Emitter, false, NativeEmitter, OutError))
+	{
+		return false;
+	}
+	VnObjectId Variable{};
+	VnObjectId Label{};
+	if (!ParseNativeObjectId(VariableId, Variable) || !ParseNativeObjectId(LabelId, Label))
+	{
+		OutError = TEXT("The Variable or label identity is not a valid id.");
+		return false;
+	}
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult Written = Native->SetValueByLabelId(Variable, Label, NativeEmitter);
+	if (Written != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetValueByLabelId failed with %d."), static_cast<int32>(Written));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::QueryVariableState(const FString& VariableId, const FHarkenEmitterHandle& Emitter,
+	FHarkenVariableState& OutState, FString& OutError)
+{
+	OutError.Reset();
+	OutState = FHarkenVariableState();
+	uint64 NativeEmitter = 0;
+	if (!RequireRunning(OutError) || !RequireContent(OutError) ||
+		!ResolveEmitterHandle(Emitter, true, NativeEmitter, OutError))
+	{
+		return false;
+	}
+	VnVariableQueryDescV1 Desc{};
+	Desc.structSize = sizeof(Desc);
+	if (!ParseNativeObjectId(VariableId, Desc.variableId))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a Variable identity."), *VariableId);
+		return false;
+	}
+	Desc.emitter = NativeEmitter;
+
+	VnVariableQueryResultV1 Result{};
+	Result.structSize = sizeof(Result);
+	VnResult Queried = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Queried = Native->QueryVariable(&Desc, &Result);
+	}
+	if (Queried != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_QueryVariable failed with %d."), static_cast<int32>(Queried));
+		return false;
+	}
+
+	OutState.bFound = true;
+	OutState.bHasEmitterOverride = Result.hasEmitterOverride != 0;
+	OutState.bResolvedFromEmitter = Result.scope != 0;
+	OutState.CurrentValue = Result.currentValue;
+	OutState.DefaultValue = Result.defaultValue;
+	OutState.RangeMin = Result.rangeMin;
+	OutState.RangeMax = Result.rangeMax;
+	OutState.PendingCount = static_cast<int32>(Result.pendingCount);
+	return true;
+}
+
+bool UHarkenSubsystem::QueryVariableAssetState(const UHarkenVariable* Variable, const FHarkenEmitterHandle& Emitter,
+	FHarkenVariableState& OutState, FString& OutError)
+{
+	OutState = FHarkenVariableState();
+	if (!RequireRunning(OutError) || !ValidateVariableAsset(Variable, OutError))
+	{
+		return false;
+	}
+	return QueryVariableState(Variable->VariableId.ToCanonicalString(), Emitter, OutState, OutError);
+}
+
+bool UHarkenSubsystem::SetBusVolume(const UHarkenBus* Bus, float VolumeDb, int32 RampMs, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateBusAsset(Bus, OutError))
+	{
+		return false;
+	}
+	return SetBusVolumeById(Bus->BusId.ToCanonicalString(), VolumeDb, RampMs, OutError);
+}
+
+bool UHarkenSubsystem::SetBusVolumeById(const FString& BusId, float VolumeDb, int32 RampMs, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	VnBusId Bus{};
+	if (!ParseNativeObjectId(BusId, Bus))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a Bus identity."), *BusId);
+		return false;
+	}
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult Result = Native->SetBusVolume(Bus, VolumeDb, static_cast<uint32>(FMath::Max(RampMs, 0)));
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetBusVolume failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+	return true;
+}
+
+bool UHarkenSubsystem::SetBusMute(const UHarkenBus* Bus, bool bMuted, int32 FadeMs, FString& OutError)
+{
+	if (!RequireRunning(OutError) || !ValidateBusAsset(Bus, OutError))
+	{
+		return false;
+	}
+	return SetBusMuteById(Bus->BusId.ToCanonicalString(), bMuted, FadeMs, OutError);
+}
+
+bool UHarkenSubsystem::SetBusMuteById(const FString& BusId, bool bMuted, int32 FadeMs, FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	VnBusId Bus{};
+	if (!ParseNativeObjectId(BusId, Bus))
+	{
+		OutError = FString::Printf(TEXT("'%s' is not a Bus identity."), *BusId);
+		return false;
+	}
+	FScopeLock Lock(&HarkenCoreLock());
+	const VnResult Result = Native->SetBusMute(Bus, bMuted ? 1u : 0u, static_cast<uint32>(FMath::Max(FadeMs, 0)));
+	if (Result != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Vn_SetBusMute failed with %d."), static_cast<int32>(Result));
+		return false;
+	}
+	return true;
+}
+
 FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 {
 	FHarkenOutputStats Stats;
@@ -1209,7 +2864,14 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	Stats.AudioDeviceId = static_cast<int32>(SessionDeviceId);
 	Stats.ContentDirectory = ContentDirectory;
 	Stats.ContentIdentity = ContentIdentity;
+	Stats.ActiveProjectId = ActiveProjectId.ToCanonicalString();
+	Stats.ActiveSetRevision = static_cast<int64>(ActiveSetRevision);
 	Stats.LastError = LastError;
+	Stats.ActiveEmitterCount = TrackedEmitters.Num();
+	Stats.ActiveFiringCount = TrackedFirings.Num();
+	Stats.AutoReapFiringCount = AutoReapFirings.Num();
+	Stats.ActiveSeekTicketCount = TrackedSeekTickets.Num();
+	Stats.ActivePackLeaseCount = TrackedLeases.Num();
 	if (Native != nullptr)
 	{
 		Stats.SupportedPackFormatMin = static_cast<int32>(Native->PackFormatOldest);
