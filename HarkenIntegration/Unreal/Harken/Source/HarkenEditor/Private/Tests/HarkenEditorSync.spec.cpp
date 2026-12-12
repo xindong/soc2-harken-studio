@@ -101,13 +101,45 @@ void FHarkenEditorSyncSpec::Define()
 	{
 		It("imports published packs, preserves asset references across display-name renames, and detects stale or invalid assets", [this]()
 		{
+			const bool bProjectHasSamples = IFileManager::Get().DirectoryExists(
+				*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Sample")));
 			const FString PublishedDir = FPaths::Combine(TempRoot, TEXT("Published"));
 			IFileManager::Get().MakeDirectory(*PublishedDir, true);
 			if (!CopySampleDirectoryToTemp(PublishedDir))
 			{
-				AddInfo(TEXT("No staged sample directory available; skipping HarkenEditor sync test."));
+				if (bProjectHasSamples)
+				{
+					AddError(TEXT("Expected staged Harken sample directory for current platform in Content/Harken/Sample."));
+				}
+				else
+				{
+					AddInfo(TEXT("No staged sample directory available; skipping HarkenEditor sync test."));
+				}
 				return;
 			}
+
+			// Saving packages from an absolute path outside ProjectContentDir MUST be refused.
+			FHarkenSyncReport OutsideSaveReport;
+			TestFalse(TEXT("SyncPublishedDirectory refuses bSavePackages=true for path outside Content/"),
+				UHarkenAssetSyncLibrary::SyncPublishedDirectory(
+					PublishedDir, UHarkenSubsystem::GetDefaultPlatformDirectoryName(), TEXT(""),
+					TargetContentPath, TEXT(""), true, OutsideSaveReport));
+			TestTrue(TEXT("outside absolute path save refusal records error"), OutsideSaveReport.HasErrors());
+
+			// Syncing from an absolute path INSIDE ProjectContentDir normalizes PublicationDirectory to Content-relative.
+			const FString ExpectedRelativeSampleDir = FString::Printf(
+				TEXT("Harken/Sample/%s"), *UHarkenSubsystem::GetDefaultPlatformDirectoryName());
+			const FString AbsoluteSampleDir = FPaths::ConvertRelativePathToFull(
+				FPaths::Combine(FPaths::ProjectContentDir(), ExpectedRelativeSampleDir));
+			const FString RelativeNormTarget = TargetContentPath + TEXT("_RelNorm");
+			ON_SCOPE_EXIT { CleanupTransientTestPackagePath(RelativeNormTarget); };
+			FHarkenSyncReport RelNormReport;
+			TestTrue(TEXT("SyncPublishedDirectory accepts absolute path under ProjectContentDir"),
+				UHarkenAssetSyncLibrary::SyncPublishedDirectory(
+					AbsoluteSampleDir, UHarkenSubsystem::GetDefaultPlatformDirectoryName(), TEXT(""),
+					RelativeNormTarget, TEXT(""), false, RelNormReport));
+			TestEqual(TEXT("absolute Content path normalized to Content-relative"),
+				RelNormReport.PublicationDirectory, ExpectedRelativeSampleDir);
 
 			// 1. Initial sync creates Init + PlayRain + StopRain packs, 2 Actions, and Master Bus.
 			FHarkenSyncReport Report;

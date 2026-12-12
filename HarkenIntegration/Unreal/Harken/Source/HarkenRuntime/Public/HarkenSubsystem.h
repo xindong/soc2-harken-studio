@@ -424,6 +424,7 @@ private:
 	bool bPendingUnloadWhenIdle = false;
 	int64 NextLeaseId = 1;
 	TArray<uint64> AutoReapFirings;
+	TArray<uint64> AutoReapSeekTickets;
 	TMap<uint64, FTrackedFiring> TrackedFirings;
 	TMap<uint64, FTrackedSeekTicket> TrackedSeekTickets;
 	TMap<uint64, FTrackedEmitter> TrackedEmitters;

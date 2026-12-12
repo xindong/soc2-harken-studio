@@ -7,6 +7,7 @@
 #include "HarkenSubsystem.h"
 #include "HarkenTypes.h"
 
+#include "Async/TaskGraphInterfaces.h"
 #include "AudioDevice.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
@@ -182,15 +183,31 @@ void FHarkenContentSpec::Define()
 
 		It("rejects stale, wrong-project, incompatible-schema, and unloaded reference assets before playback", [this]()
 		{
+			const bool bProjectHasSamples = IFileManager::Get().DirectoryExists(
+				*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Sample")));
 			FString RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid;
 			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid))
 			{
-				AddInfo(TEXT("No staged sample directory available; skipping reference validation test."));
+				if (bProjectHasSamples)
+				{
+					AddError(FString::Printf(TEXT("Expected staged Harken sample directory under %s."), *RelativeDir));
+				}
+				else
+				{
+					AddInfo(TEXT("No staged sample directory available; skipping reference validation test."));
+				}
 				return;
 			}
 			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
 			{
-				AddWarning(TEXT("Skipping subsystem reference validation because no Unreal audio device is active."));
+				if (bProjectHasSamples)
+				{
+					AddError(TEXT("No Unreal audio device is active (cannot run Harken subsystem tests with -nosound)."));
+				}
+				else
+				{
+					AddWarning(TEXT("Skipping subsystem reference validation because no Unreal audio device is active."));
+				}
 				return;
 			}
 
@@ -314,15 +331,31 @@ void FHarkenContentSpec::Define()
 	{
 		It("auto-reaps fire-and-forget handles, enforces lease protection against premature unload, and leaves zero leaks", [this]()
 		{
+			const bool bProjectHasSamples = IFileManager::Get().DirectoryExists(
+				*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Sample")));
 			FString RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid;
 			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid))
 			{
-				AddInfo(TEXT("No staged sample directory available; skipping runtime lifecycle test."));
+				if (bProjectHasSamples)
+				{
+					AddError(FString::Printf(TEXT("Expected staged Harken sample directory under %s."), *RelativeDir));
+				}
+				else
+				{
+					AddInfo(TEXT("No staged sample directory available; skipping runtime lifecycle test."));
+				}
 				return;
 			}
 			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
 			{
-				AddWarning(TEXT("Skipping subsystem lifecycle checks because no Unreal audio device is active."));
+				if (bProjectHasSamples)
+				{
+					AddError(TEXT("No Unreal audio device is active (cannot run Harken subsystem tests with -nosound)."));
+				}
+				else
+				{
+					AddWarning(TEXT("Skipping subsystem lifecycle checks because no Unreal audio device is active."));
+				}
 				return;
 			}
 
@@ -488,6 +521,21 @@ void FHarkenContentSpec::Define()
 			TestFalse(TEXT("stale emitter from prior session rejected"),
 				Subsystem->SetEmitterTransform(Session1Emitter, FTransform::Identity, Error));
 			TestTrue(TEXT("error mentions earlier session"), Error.Contains(TEXT("earlier session")));
+
+			// Async activation completing while session is Suspended must transition to Ready (not stay stuck in Loading).
+			TestTrue(TEXT("start async activation"), Subsystem->ActivatePackDirectoryAsync(RelativeDir, Error));
+			Subsystem->SuspendSession();
+			TestEqual(TEXT("session is Suspended"), Subsystem->GetSessionState(), EHarkenSessionState::Suspended);
+			const double AsyncDeadline = FPlatformTime::Seconds() + 3.0;
+			while (Subsystem->GetContentState() == EHarkenContentState::Loading && FPlatformTime::Seconds() < AsyncDeadline)
+			{
+				FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+				FPlatformProcess::Sleep(0.005f);
+			}
+			TestEqual(TEXT("async activation completed to Ready while Suspended"),
+				Subsystem->GetContentState(), EHarkenContentState::Ready);
+			Subsystem->ResumeSession();
+			TestEqual(TEXT("session resumed cleanly"), Subsystem->GetSessionState(), EHarkenSessionState::Running);
 		});
 	});
 }

@@ -338,6 +338,7 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	ContentState = EHarkenContentState::None;
 	ResetActiveContentMetadata();
 	AutoReapFirings.Empty();
+	AutoReapSeekTickets.Empty();
 	TrackedFirings.Empty();
 	TrackedSeekTickets.Empty();
 	TrackedEmitters.Empty();
@@ -397,6 +398,10 @@ void UHarkenSubsystem::ClearAllTrackedResourcesInCore()
 	if (bCoreInitialized && Native != nullptr)
 	{
 		FScopeLock Lock(&HarkenCoreLock());
+		for (const uint64 Ticket : AutoReapSeekTickets)
+		{
+			Native->ReleaseActionSeek(Ticket);
+		}
 		for (const TPair<uint64, FTrackedSeekTicket>& Pair : TrackedSeekTickets)
 		{
 			Native->ReleaseActionSeek(Pair.Key);
@@ -426,6 +431,7 @@ void UHarkenSubsystem::ClearAllTrackedResourcesInCore()
 	}
 
 	AutoReapFirings.Empty();
+	AutoReapSeekTickets.Empty();
 	TrackedFirings.Empty();
 	TrackedSeekTickets.Empty();
 	TrackedEmitters.Empty();
@@ -601,12 +607,31 @@ void UHarkenSubsystem::FailSession(const FString& Reason)
 
 void UHarkenSubsystem::ReapAutoFirings()
 {
-	if (!bCoreInitialized || Native == nullptr || AutoReapFirings.IsEmpty())
+	if (!bCoreInitialized || Native == nullptr || (AutoReapFirings.IsEmpty() && AutoReapSeekTickets.IsEmpty()))
 	{
 		return;
 	}
 
 	FScopeLock Lock(&HarkenCoreLock());
+	for (int32 Index = AutoReapSeekTickets.Num() - 1; Index >= 0; --Index)
+	{
+		const uint64 Ticket = AutoReapSeekTickets[Index];
+		VnActionSeekInfoV1 Info{};
+		Info.structSize = sizeof(Info);
+		const VnResult Queried = Native->QueryActionSeek(Ticket, &Info);
+		if (Queried != VN_OK || Info.state != VN_ACTION_SEEK_ACCEPTED)
+		{
+			if (Queried == VN_OK)
+			{
+				const VnResult Released = Native->ReleaseActionSeek(Ticket);
+				if (Released == VN_IN_USE)
+				{
+					continue;
+				}
+			}
+			AutoReapSeekTickets.RemoveAtSwap(Index, EAllowShrinking::No);
+		}
+	}
 	for (int32 Index = AutoReapFirings.Num() - 1; Index >= 0; --Index)
 	{
 		const uint64 Handle = AutoReapFirings[Index];
@@ -617,7 +642,11 @@ void UHarkenSubsystem::ReapAutoFirings()
 		{
 			if (Queried == VN_OK)
 			{
-				Native->ReleaseActionFiring(Handle);
+				const VnResult Released = Native->ReleaseActionFiring(Handle);
+				if (Released == VN_IN_USE)
+				{
+					continue;
+				}
 			}
 			AutoReapFirings.RemoveAtSwap(Index, EAllowShrinking::No);
 		}
@@ -703,7 +732,10 @@ void UHarkenSubsystem::CleanupStaleOwners()
 		FScopeLock Lock(&HarkenCoreLock());
 		for (const uint64 Ticket : StaleTickets)
 		{
-			Native->ReleaseActionSeek(Ticket);
+			if (Native->ReleaseActionSeek(Ticket) == VN_IN_USE)
+			{
+				AutoReapSeekTickets.AddUnique(Ticket);
+			}
 			TrackedSeekTickets.Remove(Ticket);
 		}
 		for (const uint64 Firing : StaleFirings)
@@ -789,7 +821,10 @@ void UHarkenSubsystem::CleanupWorldResources(UWorld* World)
 		FScopeLock Lock(&HarkenCoreLock());
 		for (const uint64 Ticket : WorldTickets)
 		{
-			Native->ReleaseActionSeek(Ticket);
+			if (Native->ReleaseActionSeek(Ticket) == VN_IN_USE)
+			{
+				AutoReapSeekTickets.AddUnique(Ticket);
+			}
 			TrackedSeekTickets.Remove(Ticket);
 		}
 		for (const uint64 Firing : WorldFirings)
@@ -1136,7 +1171,8 @@ bool UHarkenSubsystem::ActivatePublicationAsync(const FString& RootDirectory, co
 void UHarkenSubsystem::FinishAsyncActivation(bool bPrepared, FHarkenInspectedDirectory Inspected, FString PrepareError)
 {
 	ActivationAbandoned.Reset();
-	if (State != EHarkenSessionState::Running || ContentState != EHarkenContentState::Loading)
+	if ((State != EHarkenSessionState::Running && State != EHarkenSessionState::Suspended) ||
+		ContentState != EHarkenContentState::Loading)
 	{
 		return;
 	}
@@ -2233,7 +2269,10 @@ bool UHarkenSubsystem::ReleaseActionFiring(const FHarkenFiringHandle& Handle, FS
 		FScopeLock Lock(&HarkenCoreLock());
 		for (const uint64 Ticket : OrphanTickets)
 		{
-			Native->ReleaseActionSeek(Ticket);
+			if (Native->ReleaseActionSeek(Ticket) == VN_IN_USE)
+			{
+				AutoReapSeekTickets.AddUnique(Ticket);
+			}
 			TrackedSeekTickets.Remove(Ticket);
 		}
 		Result = Native->ReleaseActionFiring(NativeHandle);
@@ -2380,7 +2419,12 @@ bool UHarkenSubsystem::ReleaseActionSeek(const FHarkenSeekTicket& Ticket, FStrin
 	{
 		FScopeLock Lock(&HarkenCoreLock());
 		const VnResult Result = Native->ReleaseActionSeek(NativeTicket);
-		if (Result != VN_OK && Result != VN_STALE_HANDLE)
+		if (Result == VN_IN_USE)
+		{
+			// Seek is still VN_ACTION_SEEK_ACCEPTED; defer native release until Core applies or cancels it.
+			AutoReapSeekTickets.AddUnique(NativeTicket);
+		}
+		else if (Result != VN_OK && Result != VN_STALE_HANDLE)
 		{
 			OutError = FString::Printf(TEXT("Vn_ReleaseActionSeek failed with %d."), static_cast<int32>(Result));
 			return false;
@@ -2870,7 +2914,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	Stats.ActiveEmitterCount = TrackedEmitters.Num();
 	Stats.ActiveFiringCount = TrackedFirings.Num();
 	Stats.AutoReapFiringCount = AutoReapFirings.Num();
-	Stats.ActiveSeekTicketCount = TrackedSeekTickets.Num();
+	Stats.ActiveSeekTicketCount = TrackedSeekTickets.Num() + AutoReapSeekTickets.Num();
 	Stats.ActivePackLeaseCount = TrackedLeases.Num();
 	if (Native != nullptr)
 	{

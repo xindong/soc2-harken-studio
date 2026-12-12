@@ -293,6 +293,49 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 		return false;
 	}
 
+	// Normalize PublicationDirectory stored on assets so Content-relative UFS paths are always persisted
+	// and unportable absolute filesystem paths outside Content/ are rejected when saving packages.
+	FString StoredPublicationDir = PublishedDirectory.TrimStartAndEnd();
+	StoredPublicationDir.ReplaceInline(TEXT("\\"), TEXT("/"));
+	while (StoredPublicationDir.EndsWith(TEXT("/")))
+	{
+		StoredPublicationDir.LeftChopInline(1);
+	}
+	if (StoredPublicationDir.StartsWith(TEXT("/Game/"), ESearchCase::IgnoreCase))
+	{
+		StoredPublicationDir = StoredPublicationDir.Mid(6);
+	}
+	else if (!FPaths::IsRelative(StoredPublicationDir))
+	{
+		FString FullContentDir = FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir());
+		FPaths::NormalizeDirectoryName(FullContentDir);
+		if (!FullContentDir.EndsWith(TEXT("/")))
+		{
+			FullContentDir += TEXT("/");
+		}
+		FString FullInput = FPaths::ConvertRelativePathToFull(StoredPublicationDir);
+		FPaths::NormalizeDirectoryName(FullInput);
+		if (FullInput.StartsWith(FullContentDir, ESearchCase::IgnoreCase))
+		{
+			StoredPublicationDir = FullInput.Mid(FullContentDir.Len());
+		}
+		else if (bSavePackages)
+		{
+			AddIssue(OutReport, EHarkenSyncSeverity::Error, PublishedDirectory,
+				FString::Printf(
+					TEXT("Cannot save Harken assets referencing absolute path '%s' outside ProjectContentDir. Place published packs under Content/."),
+					*PublishedDirectory));
+			return false;
+		}
+		else
+		{
+			AddIssue(OutReport, EHarkenSyncSeverity::Warning, PublishedDirectory,
+				TEXT("Published directory is outside ProjectContentDir; storing path for transient sync only."));
+			StoredPublicationDir = FullInput;
+		}
+	}
+	OutReport.PublicationDirectory = StoredPublicationDir;
+
 	FHarkenInspectedDirectory Inspected;
 	FString InspectError;
 	if (!HarkenPackInspection::InspectDirectory(PublishedDirectory, Inspected, InspectError))
@@ -407,7 +450,7 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 		PackAsset->DisplayName = PackInfo.DisplayName;
 		PackAsset->Platform = OutReport.Platform;
 		PackAsset->Language = OutReport.Language;
-		PackAsset->PublicationDirectory = PublishedDirectory;
+		PackAsset->PublicationDirectory = StoredPublicationDir;
 		PackAsset->PackFileName = PackInfo.PackFileName;
 		PackAsset->CompanionFileName = PackInfo.CompanionFileName;
 		PackAsset->ContentRevision = static_cast<int64>(PackInfo.ContentRevision);
@@ -464,7 +507,7 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 		ActionAsset->ProjectId = PackInfo.ProjectId;
 		ActionAsset->ActionId = PackInfo.RootActionId;
 		ActionAsset->DisplayName = PackInfo.DisplayName;
-		ActionAsset->PublicationDirectory = PublishedDirectory;
+		ActionAsset->PublicationDirectory = StoredPublicationDir;
 		ActionAsset->OwningPack = OwningPack;
 		ActionAsset->PackMetadataVersion = PackInfo.PackMetadataVersion;
 		ActionAsset->bStale = false;
@@ -505,7 +548,7 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 		VarAsset->ProjectId = Inspected.ProjectId;
 		VarAsset->VariableId = VarInfo.VariableId;
 		VarAsset->DisplayName = VarInfo.DisplayName;
-		VarAsset->PublicationDirectory = PublishedDirectory;
+		VarAsset->PublicationDirectory = StoredPublicationDir;
 		VarAsset->OwningPack = InitPackAsset;
 		VarAsset->PackMetadataVersion = InitMetadataVersion;
 		VarAsset->RangeMin = VarInfo.RangeMin;
@@ -547,7 +590,7 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 		BusAsset->ProjectId = Inspected.ProjectId;
 		BusAsset->BusId = BusDesc.BusId;
 		BusAsset->DisplayName = BusDesc.DisplayName;
-		BusAsset->PublicationDirectory = PublishedDirectory;
+		BusAsset->PublicationDirectory = StoredPublicationDir;
 		BusAsset->OwningPack = InitPackAsset;
 		BusAsset->bIsMasterBus = BusDesc.bIsMasterBus;
 		BusAsset->bStale = false;
