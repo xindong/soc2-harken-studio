@@ -44,6 +44,51 @@ bool ParseNativeObjectId(const FString& Text, VnObjectId& OutId)
 	return true;
 }
 
+bool IsCurrentPlatformOrUnspecified(const FString& AssetPlatform)
+{
+	const FString Trimmed = AssetPlatform.TrimStartAndEnd();
+	return Trimmed.IsEmpty()
+		|| Trimmed.Equals(UHarkenSubsystem::GetDefaultPlatformDirectoryName(), ESearchCase::IgnoreCase);
+}
+
+// Remaps a trailing "/<AssetPlatform>[/<Language>]" segment to the running platform so shared reference assets
+// synced on one desktop platform can lease the matching pack set on another platform.
+bool TryRemapPublicationDirectoryForCurrentPlatform(const UHarkenPack* Pack, FString& OutDirectory)
+{
+	if (Pack == nullptr)
+	{
+		return false;
+	}
+	OutDirectory = Pack->PublicationDirectory.TrimStartAndEnd();
+	if (IsCurrentPlatformOrUnspecified(Pack->Platform))
+	{
+		return false;
+	}
+	FString Normalized = OutDirectory;
+	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
+	while (Normalized.EndsWith(TEXT("/")))
+	{
+		Normalized.LeftChopInline(1);
+	}
+	const FString AssetPlatform = Pack->Platform.TrimStartAndEnd();
+	const FString Language = Pack->Language.TrimStartAndEnd();
+	const FString Suffix = Language.IsEmpty()
+		? (TEXT("/") + AssetPlatform)
+		: (TEXT("/") + AssetPlatform + TEXT("/") + Language);
+	if (!Normalized.EndsWith(Suffix, ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+	const FString Root = Normalized.Left(Normalized.Len() - Suffix.Len());
+	if (Root.IsEmpty())
+	{
+		return false;
+	}
+	FString ResolveErr;
+	return HarkenPackInspection::ResolvePublicationDirectory(
+		Root, UHarkenSubsystem::GetDefaultPlatformDirectoryName(), Language, OutDirectory, ResolveErr);
+}
+
 VnObjectId ToNativeObjectId(const FHarkenObjectId& Id)
 {
 	VnObjectId Result{};
@@ -229,6 +274,7 @@ void UHarkenSubsystem::ResetActiveContentMetadata()
 	ActiveMemberHandles.Empty();
 	ActivePackContentHashes.Empty();
 	ActiveActionIds.Empty();
+	ActiveVariableIds.Empty();
 	bContentManagedByLeases = false;
 	bPendingUnloadWhenIdle = false;
 }
@@ -1381,12 +1427,20 @@ bool UHarkenSubsystem::ActivateInspectedDirectory(const FHarkenInspectedDirector
 	}
 	ActivePackContentHashes.Empty();
 	ActiveActionIds.Empty();
+	ActiveVariableIds.Empty();
 	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
 	{
 		ActivePackContentHashes.Add(Pack.PackStableId, Pack.ContentHash);
 		if (!Pack.bInit && Pack.RootActionId.IsValid())
 		{
 			ActiveActionIds.Add(Pack.RootActionId);
+		}
+	}
+	for (const FHarkenInspectedVariable& Variable : Inspected.Variables)
+	{
+		if (Variable.VariableId.IsValid())
+		{
+			ActiveVariableIds.Add(Variable.VariableId);
 		}
 	}
 	bPendingUnloadWhenIdle = false;
@@ -1521,11 +1575,28 @@ bool UHarkenSubsystem::AcquirePackAssetLease(const UObject* OwnerContext, const 
 	{
 		return false;
 	}
-	if (!AcquirePackDirectoryLease(OwnerContext, Pack->PublicationDirectory, OutLease, OutError))
+	FString LeaseDirectory = Pack->PublicationDirectory;
+	const bool bRemappedPlatform = TryRemapPublicationDirectoryForCurrentPlatform(Pack, LeaseDirectory);
+	if (!AcquirePackDirectoryLease(OwnerContext, LeaseDirectory, OutLease, OutError))
 	{
 		return false;
 	}
-	if (!ValidatePackAsset(Pack, OutError))
+	bool bValid = false;
+	if (bRemappedPlatform)
+	{
+		bValid = (Pack->ProjectId == ActiveProjectId);
+		if (!bValid)
+		{
+			OutError = FString::Printf(
+				TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
+				*Pack->GetPathName(), *Pack->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
+		}
+	}
+	else
+	{
+		bValid = ValidatePackAsset(Pack, OutError);
+	}
+	if (!bValid)
 	{
 		FString ReleaseErr;
 		ReleasePackLease(OutLease, ReleaseErr);
@@ -1734,9 +1805,27 @@ bool UHarkenSubsystem::ValidateActionAsset(const UHarkenAction* Action, FString&
 				*Action->GetPathName(), *Action->OwningPack.ToString());
 			return false;
 		}
-		if (!ValidatePackAsset(OwningPack, OutError))
+		if (IsCurrentPlatformOrUnspecified(OwningPack->Platform))
 		{
-			return false;
+			if (!ValidatePackAsset(OwningPack, OutError))
+			{
+				return false;
+			}
+		}
+		else
+		{
+			if (!ValidatePackAssetMetadata(OwningPack, OutError))
+			{
+				return false;
+			}
+			if (OwningPack->ProjectId != ActiveProjectId)
+			{
+				OutError = FString::Printf(
+					TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
+					*OwningPack->GetPathName(), *OwningPack->ProjectId.ToCanonicalString(),
+					*ActiveProjectId.ToCanonicalString());
+				return false;
+			}
 		}
 	}
 	if (!ActiveActionIds.Contains(Action->ActionId))
@@ -1801,10 +1890,34 @@ bool UHarkenSubsystem::ValidateVariableAsset(const UHarkenVariable* Variable, FS
 				*Variable->GetPathName(), *Variable->OwningPack.ToString());
 			return false;
 		}
-		if (!ValidatePackAsset(OwningPack, OutError))
+		if (IsCurrentPlatformOrUnspecified(OwningPack->Platform))
 		{
-			return false;
+			if (!ValidatePackAsset(OwningPack, OutError))
+			{
+				return false;
+			}
 		}
+		else
+		{
+			if (!ValidatePackAssetMetadata(OwningPack, OutError))
+			{
+				return false;
+			}
+			if (OwningPack->ProjectId != ActiveProjectId)
+			{
+				OutError = FString::Printf(
+					TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
+					*OwningPack->GetPathName(), *OwningPack->ProjectId.ToCanonicalString(),
+					*ActiveProjectId.ToCanonicalString());
+				return false;
+			}
+		}
+	}
+	if (!ActiveVariableIds.Contains(Variable->VariableId))
+	{
+		OutError = FString::Printf(TEXT("Harken Variable '%s' (%s) is not present in the active pack set."),
+			*Variable->GetPathName(), *Variable->VariableId.ToCanonicalString());
+		return false;
 	}
 	return true;
 }

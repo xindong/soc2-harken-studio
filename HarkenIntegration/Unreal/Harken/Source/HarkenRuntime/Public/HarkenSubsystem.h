@@ -420,6 +420,7 @@ private:
 	TMap<uint64, uint64> ActiveMemberHandles;
 	TMap<uint64, uint64> ActivePackContentHashes;
 	TSet<FHarkenObjectId> ActiveActionIds;
+	TSet<FHarkenObjectId> ActiveVariableIds;
 	bool bContentManagedByLeases = false;
 	bool bPendingUnloadWhenIdle = false;
 	int64 NextLeaseId = 1;

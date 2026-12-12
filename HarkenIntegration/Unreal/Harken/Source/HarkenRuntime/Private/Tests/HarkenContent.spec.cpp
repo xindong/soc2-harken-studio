@@ -536,6 +536,46 @@ void FHarkenContentSpec::Define()
 				Subsystem->GetContentState(), EHarkenContentState::Ready);
 			Subsystem->ResumeSession();
 			TestEqual(TEXT("session resumed cleanly"), Subsystem->GetSessionState(), EHarkenSessionState::Running);
+
+			// Cross-platform shared reference asset validation: OwningPack synced on another platform has a different
+			// PackStableId and ContentHash, so Action validation must still accept valid ProjectId + active ActionId
+			// while continuing to reject stale assets, wrong ProjectId, or unknown ActionId.
+			{
+				FHarkenInspectedDirectory ActiveInspected;
+				TestTrue(TEXT("inspect active sample dir for cross-platform asset test"),
+					HarkenPackInspection::InspectDirectory(RelativeDir, ActiveInspected, Error));
+
+				UHarkenPack* ForeignPack = NewObject<UHarkenPack>(GetTransientPackage());
+				ForeignPack->ProjectId = ActiveInspected.ProjectId;
+				ForeignPack->PackStableIdHex = TEXT("1111222233334444");
+				ForeignPack->ContentHashHex = TEXT("5555666677778888");
+				ForeignPack->Platform = TEXT("OtherPlatform");
+				ForeignPack->PublicationDirectory = TEXT("Harken/Sample/OtherPlatform");
+				ForeignPack->PackMetadataVersion = ActiveInspected.Packs.Num() > 0 ? ActiveInspected.Packs[0].PackMetadataVersion : 5;
+
+				UHarkenAction* SharedAction = NewObject<UHarkenAction>(GetTransientPackage());
+				SharedAction->ProjectId = ActiveInspected.ProjectId;
+				SharedAction->ActionId = FHarkenObjectId(PlayRainGuid);
+				SharedAction->OwningPack = ForeignPack;
+				SharedAction->PackMetadataVersion = ForeignPack->PackMetadataVersion;
+
+				TestTrue(TEXT("cross-platform Action asset validates against active project and ActionId"),
+					Subsystem->ValidateActionAsset(SharedAction, Error));
+
+				ForeignPack->bStale = true;
+				TestFalse(TEXT("cross-platform Action with stale OwningPack is rejected"),
+					Subsystem->ValidateActionAsset(SharedAction, Error));
+				ForeignPack->bStale = false;
+
+				ForeignPack->ProjectId = FHarkenObjectId(TEXT("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+				TestFalse(TEXT("cross-platform Action with mismatched OwningPack ProjectId is rejected"),
+					Subsystem->ValidateActionAsset(SharedAction, Error));
+				ForeignPack->ProjectId = ActiveInspected.ProjectId;
+
+				SharedAction->ActionId = FHarkenObjectId(TEXT("bbbbbbbb-cccc-dddd-eeee-ffffffffffff"));
+				TestFalse(TEXT("cross-platform Action with unknown ActionId is rejected"),
+					Subsystem->ValidateActionAsset(SharedAction, Error));
+			}
 		});
 	});
 }

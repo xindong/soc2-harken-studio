@@ -294,12 +294,18 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 	}
 
 	// Normalize PublicationDirectory stored on assets so Content-relative UFS paths are always persisted
-	// and unportable absolute filesystem paths outside Content/ are rejected when saving packages.
+	// and unportable absolute filesystem paths outside Content/ or traversal segments are rejected.
 	FString StoredPublicationDir = PublishedDirectory.TrimStartAndEnd();
 	StoredPublicationDir.ReplaceInline(TEXT("\\"), TEXT("/"));
 	while (StoredPublicationDir.EndsWith(TEXT("/")))
 	{
 		StoredPublicationDir.LeftChopInline(1);
+	}
+	if (StoredPublicationDir.Equals(TEXT("/Game"), ESearchCase::IgnoreCase))
+	{
+		AddIssue(OutReport, EHarkenSyncSeverity::Error, PublishedDirectory,
+			TEXT("Published directory cannot be the Content root '/Game'; specify a publication subdirectory."));
+		return false;
 	}
 	if (StoredPublicationDir.StartsWith(TEXT("/Game/"), ESearchCase::IgnoreCase))
 	{
@@ -332,6 +338,21 @@ bool UHarkenAssetSyncLibrary::SyncPublishedDirectory(const FString& PublishedDir
 			AddIssue(OutReport, EHarkenSyncSeverity::Warning, PublishedDirectory,
 				TEXT("Published directory is outside ProjectContentDir; storing path for transient sync only."));
 			StoredPublicationDir = FullInput;
+		}
+	}
+	else
+	{
+		TArray<FString> Segments;
+		StoredPublicationDir.ParseIntoArray(Segments, TEXT("/"), true);
+		for (const FString& Segment : Segments)
+		{
+			if (Segment == TEXT(".."))
+			{
+				AddIssue(OutReport, EHarkenSyncSeverity::Error, PublishedDirectory,
+					FString::Printf(TEXT("Published directory '%s' must not contain parent-directory traversal ('..')."),
+						*PublishedDirectory));
+				return false;
+			}
 		}
 	}
 	OutReport.PublicationDirectory = StoredPublicationDir;
@@ -684,8 +705,15 @@ bool UHarkenAssetSyncLibrary::ValidateHarkenAssets(const FString& TargetContentP
 	bool bHasInspectedDir = false;
 	FHarkenInspectedDirectory Inspected;
 	TMap<uint64, const FHarkenInspectedPack*> InspectedPacksByStableId;
+	TMap<FString, const FHarkenInspectedPack*> InspectedPacksByFileName;
 	TSet<FHarkenObjectId> InspectedActionIds;
 	TSet<FHarkenObjectId> InspectedVariableIds;
+	FString NormalizedExpectedDir = ExpectedPublishedDirectory.TrimStartAndEnd();
+	NormalizedExpectedDir.ReplaceInline(TEXT("\\"), TEXT("/"));
+	while (NormalizedExpectedDir.EndsWith(TEXT("/")))
+	{
+		NormalizedExpectedDir.LeftChopInline(1);
+	}
 
 	if (!ExpectedPublishedDirectory.TrimStartAndEnd().IsEmpty())
 	{
@@ -700,6 +728,7 @@ bool UHarkenAssetSyncLibrary::ValidateHarkenAssets(const FString& TargetContentP
 		for (const FHarkenInspectedPack& Pack : Inspected.Packs)
 		{
 			InspectedPacksByStableId.Add(Pack.PackStableId, &Pack);
+			InspectedPacksByFileName.Add(Pack.PackFileName.ToLower(), &Pack);
 			if (!Pack.bInit && Pack.RootActionId.IsValid())
 			{
 				InspectedActionIds.Add(Pack.RootActionId);
@@ -771,20 +800,42 @@ bool UHarkenAssetSyncLibrary::ValidateHarkenAssets(const FString& TargetContentP
 		}
 		if (bHasInspectedDir)
 		{
-			const FHarkenInspectedPack* const* Found = InspectedPacksByStableId.Find(StableId);
-			if (Found == nullptr || *Found == nullptr)
+			const FString AssetPlatform = Pack->Platform.TrimStartAndEnd();
+			const FString AssetLang = Pack->Language.TrimStartAndEnd();
+			const FString PlatformSuffix = AssetLang.IsEmpty()
+				? (TEXT("/") + AssetPlatform)
+				: (TEXT("/") + AssetPlatform + TEXT("/") + AssetLang);
+			const bool bCrossPlatformDir = !AssetPlatform.IsEmpty()
+				&& !NormalizedExpectedDir.EndsWith(PlatformSuffix, ESearchCase::IgnoreCase)
+				&& !NormalizedExpectedDir.Equals(Pack->PublicationDirectory, ESearchCase::IgnoreCase);
+
+			if (bCrossPlatformDir)
 			{
-				AddIssue(OutReport, EHarkenSyncSeverity::Error, Path,
-					FString::Printf(TEXT("Pack %s is missing from published directory %s."), *Pack->PackStableIdHex, *ExpectedPublishedDirectory));
-			}
-			else if (!Pack->ContentHashHex.IsEmpty())
-			{
-				uint64 AssetHash = 0;
-				if (!Pack->TryGetContentHash(AssetHash) || AssetHash != (*Found)->ContentHash)
+				const FHarkenInspectedPack* const* ByName = InspectedPacksByFileName.Find(Pack->PackFileName.ToLower());
+				if (ByName == nullptr || *ByName == nullptr || (*ByName)->bInit != Pack->bIsInitPack)
 				{
 					AddIssue(OutReport, EHarkenSyncSeverity::Error, Path,
-						FString::Printf(TEXT("Pack content hash mismatch: asset %s vs published %s."),
-							*Pack->ContentHashHex, *UHarkenPack::FormatHex64((*Found)->ContentHash)));
+						FString::Printf(TEXT("Pack file '%s' is missing from published directory %s."),
+							*Pack->PackFileName, *ExpectedPublishedDirectory));
+				}
+			}
+			else
+			{
+				const FHarkenInspectedPack* const* Found = InspectedPacksByStableId.Find(StableId);
+				if (Found == nullptr || *Found == nullptr)
+				{
+					AddIssue(OutReport, EHarkenSyncSeverity::Error, Path,
+						FString::Printf(TEXT("Pack %s is missing from published directory %s."), *Pack->PackStableIdHex, *ExpectedPublishedDirectory));
+				}
+				else if (!Pack->ContentHashHex.IsEmpty())
+				{
+					uint64 AssetHash = 0;
+					if (!Pack->TryGetContentHash(AssetHash) || AssetHash != (*Found)->ContentHash)
+					{
+						AddIssue(OutReport, EHarkenSyncSeverity::Error, Path,
+							FString::Printf(TEXT("Pack content hash mismatch: asset %s vs published %s."),
+								*Pack->ContentHashHex, *UHarkenPack::FormatHex64((*Found)->ContentHash)));
+					}
 				}
 			}
 		}
