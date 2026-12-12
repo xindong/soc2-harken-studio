@@ -12,6 +12,7 @@
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
+#include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/AutomationTest.h"
@@ -575,6 +576,57 @@ void FHarkenContentSpec::Define()
 				SharedAction->ActionId = FHarkenObjectId(TEXT("bbbbbbbb-cccc-dddd-eeee-ffffffffffff"));
 				TestFalse(TEXT("cross-platform Action with unknown ActionId is rejected"),
 					Subsystem->ValidateActionAsset(SharedAction, Error));
+			}
+
+			// GameInstance and GameInstanceSubsystem leases must survive transient/map UWorld teardown,
+			// while world-scoped leases and emitters bound to that UWorld are still cleaned up.
+			{
+				UWorld* TransientWorld = UWorld::CreateWorld(
+					EWorldType::Game, false, TEXT("HarkenLeaseTeardownTestWorld"));
+				TestNotNull(TEXT("created transient world for lease teardown test"), TransientWorld);
+				ON_SCOPE_EXIT
+				{
+					if (TransientWorld != nullptr)
+					{
+						TransientWorld->DestroyWorld(false);
+					}
+				};
+
+				FHarkenPackLeaseHandle SubsystemLease;
+				FHarkenPackLeaseHandle GameInstanceLease;
+				FHarkenPackLeaseHandle WorldLease;
+				FHarkenEmitterHandle WorldEmitter;
+				TestTrue(TEXT("GameInstanceSubsystem lease acquired"),
+					Subsystem->AcquirePackDirectoryLease(Subsystem, RelativeDir, SubsystemLease, Error));
+				TestTrue(TEXT("GameInstance lease acquired"),
+					Subsystem->AcquirePackDirectoryLease(TestGameInstance, RelativeDir, GameInstanceLease, Error));
+				TestTrue(TEXT("World-scoped lease acquired"),
+					Subsystem->AcquirePackDirectoryLease(TransientWorld, RelativeDir, WorldLease, Error));
+				TestTrue(TEXT("World-scoped emitter created"),
+					Subsystem->CreateEmitter(TransientWorld, FTransform::Identity, 1.0f, WorldEmitter, Error));
+				TestEqual(TEXT("3 leases active before world teardown"),
+					Subsystem->GetOutputStats().ActivePackLeaseCount, 3);
+				TestEqual(TEXT("1 world emitter active before world teardown"),
+					Subsystem->GetOutputStats().ActiveEmitterCount, 1);
+
+				FWorldDelegates::OnWorldBeginTearDown.Broadcast(TransientWorld);
+				Subsystem->RunMaintenancePass();
+
+				TestEqual(TEXT("world-scoped emitter removed on world teardown"),
+					Subsystem->GetOutputStats().ActiveEmitterCount, 0);
+				TestEqual(TEXT("GameInstance and Subsystem leases survived world teardown"),
+					Subsystem->GetOutputStats().ActivePackLeaseCount, 2);
+				TestEqual(TEXT("content remains Ready after transient world teardown"),
+					Subsystem->GetContentState(), EHarkenContentState::Ready);
+
+				TestTrue(TEXT("release surviving GameInstanceSubsystem lease"),
+					Subsystem->ReleasePackLease(SubsystemLease, Error));
+				TestTrue(TEXT("release surviving GameInstance lease"),
+					Subsystem->ReleasePackLease(GameInstanceLease, Error));
+				TestEqual(TEXT("0 leases after releasing surviving leases"),
+					Subsystem->GetOutputStats().ActivePackLeaseCount, 0);
+				TestTrue(TEXT("content unloads once surviving leases are released"),
+					PumpAudioUntil([Subsystem]() { return Subsystem->GetContentState() == EHarkenContentState::None; }, 1.5));
 			}
 		});
 	});

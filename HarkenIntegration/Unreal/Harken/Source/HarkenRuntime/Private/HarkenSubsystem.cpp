@@ -117,6 +117,12 @@ UWorld* ResolveOwnerWorld(const UObject* OwnerContext)
 	{
 		return nullptr;
 	}
+	// GameInstance and GameInstanceSubsystems span map loads and transient startup worlds,
+	// so their leases and handles must not be torn down when an individual UWorld ends.
+	if (OwnerContext->IsA<UGameInstance>() || OwnerContext->IsA<UGameInstanceSubsystem>())
+	{
+		return nullptr;
+	}
 	if (UWorld* DirectWorld = const_cast<UWorld*>(Cast<UWorld>(OwnerContext)))
 	{
 		return DirectWorld;
