@@ -628,6 +628,43 @@ void FHarkenContentSpec::Define()
 				TestTrue(TEXT("content unloads once surviving leases are released"),
 					PumpAudioUntil([Subsystem]() { return Subsystem->GetContentState() == EHarkenContentState::None; }, 1.5));
 			}
+
+			// PIE EndPlayMap safety: no object inside TestGameInstance's outer hierarchy may be rooted
+			// (mirrors UEditorEngine::EndPlayMap's ForEachObjectWithOuter -> MarkAsGarbage check), and
+			// repeated StartSession/StopSession cycles must unregister and unroot transient submixes cleanly.
+			{
+				int32 RootedUnderGameInstance = 0;
+				ForEachObjectWithOuter(TestGameInstance,
+					[&RootedUnderGameInstance, Subsystem](UObject* Obj)
+					{
+						if (Obj != nullptr && Obj != Subsystem && Obj->IsRooted())
+						{
+							++RootedUnderGameInstance;
+						}
+					},
+					EGetObjectsFlags::IncludeNestedObjects);
+				TestEqual(TEXT("no rooted objects under GameInstance while Harken session is running"),
+					RootedUnderGameInstance, 0);
+
+				Subsystem->StopSession();
+				Subsystem->StopSession(); // Idempotent second stop must not double-release.
+				FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+
+				TestTrue(TEXT("restart session cleanly after idempotent double StopSession"),
+					Subsystem->StartSession(Error));
+				RootedUnderGameInstance = 0;
+				ForEachObjectWithOuter(TestGameInstance,
+					[&RootedUnderGameInstance, Subsystem](UObject* Obj)
+					{
+						if (Obj != nullptr && Obj != Subsystem && Obj->IsRooted())
+						{
+							++RootedUnderGameInstance;
+						}
+					},
+					EGetObjectsFlags::IncludeNestedObjects);
+				TestEqual(TEXT("still no rooted objects under GameInstance after session restart"),
+					RootedUnderGameInstance, 0);
+			}
 		});
 	});
 }

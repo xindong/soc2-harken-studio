@@ -3,6 +3,7 @@
 #include "Async/Async.h"
 #include "AudioDevice.h"
 #include "AudioDeviceManager.h"
+#include "AudioThread.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
@@ -409,7 +410,12 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	OutputSound = NewObject<UHarkenOutputSound>(this);
 	OutputSound->Configure(SessionSampleRate, SessionChannels, Gate);
 
-	HarkenSubmix = NewObject<USoundSubmix>(this, TEXT("HarkenSubmix"), RF_Transient);
+	// Outer must stay outside the GameInstance hierarchy: FMixerDevice::LoadSoundSubmix roots
+	// registered submixes, which would otherwise trip EndPlayMap's !IsRooted() assert on PIE stop.
+	HarkenSubmix = NewObject<USoundSubmix>(
+		GetTransientPackage(),
+		MakeUniqueObjectName(GetTransientPackage(), USoundSubmix::StaticClass(), TEXT("HarkenSubmix")),
+		RF_Transient);
 	Device->RegisterSoundSubmix(HarkenSubmix, true);
 	OutputSound->SoundSubmixObject = HarkenSubmix;
 
@@ -551,17 +557,49 @@ void UHarkenSubsystem::StopSession()
 
 void UHarkenSubsystem::ReleaseOutputObjects()
 {
-	if (HarkenSubmix != nullptr && GEngine != nullptr && GEngine->GetAudioDeviceManager() != nullptr)
+	USoundSubmix* SubmixToRelease = HarkenSubmix.Get();
+	OutputComponent = nullptr;
+	OutputSound = nullptr;
+	HarkenSubmix = nullptr;
+
+	if (SubmixToRelease == nullptr)
+	{
+		return;
+	}
+
+	bool bDispatchedUnregister = false;
+	if (GEngine != nullptr && GEngine->GetAudioDeviceManager() != nullptr)
 	{
 		FAudioDeviceHandle Device = GEngine->GetAudioDeviceManager()->GetAudioDevice(SessionDeviceId);
 		if (Device.IsValid())
 		{
-			Device->UnregisterSoundSubmix(HarkenSubmix, false);
+			Device->UnregisterSoundSubmix(SubmixToRelease, false);
+			bDispatchedUnregister = true;
 		}
 	}
-	OutputComponent = nullptr;
-	OutputSound = nullptr;
-	HarkenSubmix = nullptr;
+
+	TWeakObjectPtr<USoundSubmix> SubmixWeak = SubmixToRelease;
+	auto ClearSubmixRoot = [SubmixWeak]()
+	{
+		if (SubmixWeak.IsValid() && SubmixWeak->IsRooted())
+		{
+			SubmixWeak->RemoveFromRoot();
+		}
+	};
+
+	if (bDispatchedUnregister && IsAudioThreadRunning())
+	{
+		// Queue behind UnregisterSoundSubmix on the audio thread so UnloadSoundSubmix completes
+		// before removing the root flag on the game thread.
+		FAudioThread::RunCommandOnAudioThread([ClearSubmixRoot]()
+		{
+			AsyncTask(ENamedThreads::GameThread, ClearSubmixRoot);
+		});
+	}
+	else
+	{
+		ClearSubmixRoot();
+	}
 }
 
 void UHarkenSubsystem::SuspendSession()
