@@ -188,6 +188,27 @@ void FHarkenEditorSyncSpec::Define()
 			TestTrue(TEXT("ValidateHarkenAssets passes on synced directory"),
 				UHarkenAssetSyncLibrary::ValidateHarkenAssets(TargetContentPath, PublishedDir, ValidateReport));
 
+			// Editor audit still catches pack content hash drift even though runtime validation allows it.
+			if (UHarkenPack* PlayRainPack = PlayRainAction->OwningPack.LoadSynchronous())
+			{
+				const FString OriginalPackHash = PlayRainPack->ContentHashHex;
+				PlayRainPack->ContentHashHex = TEXT("deadbeefcafebabe");
+
+				FHarkenSyncReport DriftValidateReport;
+				TestFalse(TEXT("ValidateHarkenAssets reports error on pack content hash mismatch"),
+					UHarkenAssetSyncLibrary::ValidateHarkenAssets(TargetContentPath, PublishedDir, DriftValidateReport));
+				TestTrue(TEXT("hash drift audit report has errors"), DriftValidateReport.HasErrors());
+				const bool bHasHashMismatchDiagnostic = DriftValidateReport.Issues.ContainsByPredicate(
+					[](const FHarkenSyncIssue& Issue)
+					{
+						return Issue.Severity == EHarkenSyncSeverity::Error
+							&& Issue.Message.Contains(TEXT("content hash mismatch"));
+					});
+				TestTrue(TEXT("hash drift diagnostic mentions content hash mismatch"), bHasHashMismatchDiagnostic);
+
+				PlayRainPack->ContentHashHex = OriginalPackHash;
+			}
+
 			// 2. Rename display name in PlayRain.json and re-sync: must update SAME asset in place!
 			const FString PlayRainJsonPath = FPaths::Combine(PublishedDir, TEXT("PlayRain.json"));
 			FString PlayRainJsonText;

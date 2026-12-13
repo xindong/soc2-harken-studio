@@ -1621,27 +1621,12 @@ bool UHarkenSubsystem::AcquirePackAssetLease(const UObject* OwnerContext, const 
 		return false;
 	}
 	FString LeaseDirectory = Pack->PublicationDirectory;
-	const bool bRemappedPlatform = TryRemapPublicationDirectoryForCurrentPlatform(Pack, LeaseDirectory);
+	TryRemapPublicationDirectoryForCurrentPlatform(Pack, LeaseDirectory);
 	if (!AcquirePackDirectoryLease(OwnerContext, LeaseDirectory, OutLease, OutError))
 	{
 		return false;
 	}
-	bool bValid = false;
-	if (bRemappedPlatform)
-	{
-		bValid = (Pack->ProjectId == ActiveProjectId);
-		if (!bValid)
-		{
-			OutError = FString::Printf(
-				TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
-				*Pack->GetPathName(), *Pack->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
-		}
-	}
-	else
-	{
-		bValid = ValidatePackAsset(Pack, OutError);
-	}
-	if (!bValid)
+	if (!ValidatePackAsset(Pack, OutError))
 	{
 		FString ReleaseErr;
 		ReleasePackLease(OutLease, ReleaseErr);
@@ -1775,25 +1760,20 @@ bool UHarkenSubsystem::ValidatePackAsset(const UHarkenPack* Pack, FString& OutEr
 			*Pack->GetPathName(), *Pack->ProjectId.ToCanonicalString(), *ActiveProjectId.ToCanonicalString());
 		return false;
 	}
-	uint64 PackStableId = 0;
-	Pack->TryGetPackStableId(PackStableId);
-	const uint64* LoadedHash = ActivePackContentHashes.Find(PackStableId);
-	if (LoadedHash == nullptr)
+	if (IsCurrentPlatformOrUnspecified(Pack->Platform))
 	{
-		OutError = FString::Printf(TEXT("Pack '%s' (%s) is not loaded in the active pack set."),
-			*Pack->GetPathName(), *Pack->PackStableIdHex);
-		return false;
-	}
-	if (!Pack->ContentHashHex.IsEmpty())
-	{
-		uint64 AssetHash = 0;
-		if (!Pack->TryGetContentHash(AssetHash) || AssetHash != *LoadedHash)
+		uint64 PackStableId = 0;
+		Pack->TryGetPackStableId(PackStableId);
+		if (!ActivePackContentHashes.Contains(PackStableId))
 		{
-			OutError = FString::Printf(TEXT("Content generation mismatch for pack '%s': asset hash %s does not match loaded pack %s."),
-				*Pack->GetPathName(), *Pack->ContentHashHex, *UHarkenPack::FormatHex64(*LoadedHash));
+			OutError = FString::Printf(TEXT("Pack '%s' (%s) is not loaded in the active pack set."),
+				*Pack->GetPathName(), *Pack->PackStableIdHex);
 			return false;
 		}
 	}
+	// ContentHashHex drift is intentionally not a runtime blocker: volume/mix republishes preserve
+	// ProjectId, PackMetadataVersion, PackStableId, and Action/Variable IDs so artists can iterate
+	// without re-syncing reference assets. Strict hash auditing remains in Editor ValidateHarkenAssets.
 	return true;
 }
 
@@ -1850,27 +1830,9 @@ bool UHarkenSubsystem::ValidateActionAsset(const UHarkenAction* Action, FString&
 				*Action->GetPathName(), *Action->OwningPack.ToString());
 			return false;
 		}
-		if (IsCurrentPlatformOrUnspecified(OwningPack->Platform))
+		if (!ValidatePackAsset(OwningPack, OutError))
 		{
-			if (!ValidatePackAsset(OwningPack, OutError))
-			{
-				return false;
-			}
-		}
-		else
-		{
-			if (!ValidatePackAssetMetadata(OwningPack, OutError))
-			{
-				return false;
-			}
-			if (OwningPack->ProjectId != ActiveProjectId)
-			{
-				OutError = FString::Printf(
-					TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
-					*OwningPack->GetPathName(), *OwningPack->ProjectId.ToCanonicalString(),
-					*ActiveProjectId.ToCanonicalString());
-				return false;
-			}
+			return false;
 		}
 	}
 	if (!ActiveActionIds.Contains(Action->ActionId))
@@ -1935,27 +1897,9 @@ bool UHarkenSubsystem::ValidateVariableAsset(const UHarkenVariable* Variable, FS
 				*Variable->GetPathName(), *Variable->OwningPack.ToString());
 			return false;
 		}
-		if (IsCurrentPlatformOrUnspecified(OwningPack->Platform))
+		if (!ValidatePackAsset(OwningPack, OutError))
 		{
-			if (!ValidatePackAsset(OwningPack, OutError))
-			{
-				return false;
-			}
-		}
-		else
-		{
-			if (!ValidatePackAssetMetadata(OwningPack, OutError))
-			{
-				return false;
-			}
-			if (OwningPack->ProjectId != ActiveProjectId)
-			{
-				OutError = FString::Printf(
-					TEXT("Project mismatch for pack '%s': asset project %s does not match active project %s."),
-					*OwningPack->GetPathName(), *OwningPack->ProjectId.ToCanonicalString(),
-					*ActiveProjectId.ToCanonicalString());
-				return false;
-			}
+			return false;
 		}
 	}
 	if (!ActiveVariableIds.Contains(Variable->VariableId))

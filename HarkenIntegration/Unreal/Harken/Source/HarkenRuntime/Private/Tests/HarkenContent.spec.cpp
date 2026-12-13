@@ -257,6 +257,7 @@ void FHarkenContentSpec::Define()
 			PackAsset->ProjectId = PlayRainPackInfo->ProjectId;
 			PackAsset->PackStableIdHex = UHarkenPack::FormatHex64(PlayRainPackInfo->PackStableId);
 			PackAsset->InitPackStableIdHex = UHarkenPack::FormatHex64(PlayRainPackInfo->InitPackStableId);
+			PackAsset->Platform = UHarkenSubsystem::GetDefaultPlatformDirectoryName();
 			PackAsset->PublicationDirectory = RelativeDir;
 			PackAsset->ContentHashHex = UHarkenPack::FormatHex64(PlayRainPackInfo->ContentHash);
 			PackAsset->PackMetadataVersion = PlayRainPackInfo->PackMetadataVersion;
@@ -290,12 +291,68 @@ void FHarkenContentSpec::Define()
 			TestTrue(TEXT("schema error is diagnostic"), Error.Contains(TEXT("incompatible packMetadataVersion")));
 			ActionAsset->PackMetadataVersion = PlayRainPackInfo->PackMetadataVersion;
 
-			// 4. Content hash generation mismatch rejected.
-			const FString OriginalHash = PackAsset->ContentHashHex;
-			PackAsset->ContentHashHex = TEXT("deadbeefcafebabe");
-			TestFalse(TEXT("generation mismatch rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
-			TestTrue(TEXT("generation mismatch error is diagnostic"), Error.Contains(TEXT("generation mismatch")));
-			PackAsset->ContentHashHex = OriginalHash;
+			// 4. Same-platform content hash drift (e.g. mix/volume republish without re-sync) is allowed
+			// at runtime when ProjectId, schema, PackStableId, and ActionId remain valid.
+			{
+				const FString OriginalHash = PackAsset->ContentHashHex;
+				PackAsset->ContentHashHex = TEXT("deadbeefcafebabe");
+				TestTrue(TEXT("same-platform hash drift still validates pack at runtime"),
+					Subsystem->ValidatePackAsset(PackAsset, Error));
+				TestTrue(TEXT("same-platform hash drift still validates Action at runtime"),
+					Subsystem->ValidateActionAsset(ActionAsset, Error));
+
+				FHarkenFiringHandle DriftFiring;
+				TestTrue(TEXT("same-platform hash drift still posts Action playback"),
+					Subsystem->PostActionWithHandle(ActionAsset, FHarkenEmitterHandle(), nullptr, DriftFiring, Error));
+				if (DriftFiring.IsValid())
+				{
+					Subsystem->StopActionFiring(DriftFiring, 0, Error);
+					Subsystem->ReleaseActionFiring(DriftFiring, Error);
+				}
+
+				// 4b. Stale owning pack is still rejected.
+				PackAsset->bStale = true;
+				TestFalse(TEXT("stale owning pack rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+				TestTrue(TEXT("stale owning pack error is diagnostic"), Error.Contains(TEXT("stale")));
+				PackAsset->bStale = false;
+
+				// 4c. Missing / renamed same-platform PackStableId is still rejected.
+				const FString OriginalStableId = PackAsset->PackStableIdHex;
+				PackAsset->PackStableIdHex = TEXT("1122334455667788");
+				TestFalse(TEXT("renamed/missing same-platform PackStableId rejected by ValidatePackAsset"),
+					Subsystem->ValidatePackAsset(PackAsset, Error));
+				TestTrue(TEXT("missing PackStableId error is diagnostic"), Error.Contains(TEXT("not loaded")));
+				TestFalse(TEXT("renamed/missing same-platform PackStableId rejected by ValidateActionAsset"),
+					Subsystem->ValidateActionAsset(ActionAsset, Error));
+				PackAsset->PackStableIdHex = OriginalStableId;
+
+				// 4d. Deleted / unknown ActionId and VariableId are still rejected.
+				const FHarkenObjectId OriginalActionId = ActionAsset->ActionId;
+				ActionAsset->ActionId = FHarkenObjectId(TEXT("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+				TestFalse(TEXT("deleted/unknown ActionId rejected"), Subsystem->ValidateActionAsset(ActionAsset, Error));
+				TestTrue(TEXT("unknown ActionId error is diagnostic"), Error.Contains(TEXT("not present")));
+				ActionAsset->ActionId = OriginalActionId;
+
+				UHarkenVariable* MissingVar = NewObject<UHarkenVariable>(GetTransientPackage());
+				MissingVar->ProjectId = PackAsset->ProjectId;
+				MissingVar->VariableId = FHarkenObjectId(TEXT("cccccccc-dddd-eeee-ffff-111111111111"));
+				MissingVar->OwningPack = PackAsset;
+				MissingVar->PackMetadataVersion = PackAsset->PackMetadataVersion;
+				TestFalse(TEXT("deleted/unknown VariableId rejected"), Subsystem->ValidateVariableAsset(MissingVar, Error));
+				TestTrue(TEXT("unknown VariableId error is diagnostic"), Error.Contains(TEXT("not present")));
+
+				// 4e. AcquirePackAssetLease also succeeds on same-platform hash drift.
+				FHarkenPackLeaseHandle DriftLease;
+				TestTrue(TEXT("AcquirePackAssetLease accepts same-platform hash drift"),
+					Subsystem->AcquirePackAssetLease(nullptr, PackAsset, DriftLease, Error));
+				if (DriftLease.IsValid())
+				{
+					TestTrue(TEXT("ReleasePackLease succeeds after hash-drift lease"),
+						Subsystem->ReleasePackLease(DriftLease, Error));
+				}
+
+				PackAsset->ContentHashHex = OriginalHash;
+			}
 
 			// 5. Companion/binary mismatch in directory rejected during inspection.
 			{
@@ -560,6 +617,8 @@ void FHarkenContentSpec::Define()
 				SharedAction->OwningPack = ForeignPack;
 				SharedAction->PackMetadataVersion = ForeignPack->PackMetadataVersion;
 
+				TestTrue(TEXT("cross-platform Pack asset validates against active project"),
+					Subsystem->ValidatePackAsset(ForeignPack, Error));
 				TestTrue(TEXT("cross-platform Action asset validates against active project and ActionId"),
 					Subsystem->ValidateActionAsset(SharedAction, Error));
 
