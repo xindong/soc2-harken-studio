@@ -17,10 +17,18 @@ class FHarkenUfsByteSource
 {
 public:
 	static TUniquePtr<FHarkenUfsByteSource> Open(const FString& VirtualPath, FString& OutError);
+#if WITH_EDITOR
+	// Removes shadow copies left behind by terminated editor processes (and cleans the current
+	// process's shadow folder on module shutdown). Never compiled into packaged builds.
+	static void CleanupStaleShadowFiles(bool bRemoveCurrentProcessDir = false);
+#endif
 
-	~FHarkenUfsByteSource() = default;
+	~FHarkenUfsByteSource();
 
 	uint64 GetByteLength() const { return FileSize; }
+#if WITH_EDITOR
+	const FString& GetOwnedShadowFilePathForTests() const { return OwnedShadowFilePath; }
+#endif
 
 	VnByteSourceDescV1 MakeDesc();
 
@@ -29,10 +37,17 @@ public:
 	static void ReleaseCallback(void* UserData);
 
 private:
-	FHarkenUfsByteSource(TUniquePtr<IFileHandle> InHandle, uint64 InFileSize);
+	FHarkenUfsByteSource(TUniquePtr<IFileHandle> InHandle, uint64 InFileSize
+#if WITH_EDITOR
+		, FString InOwnedShadowFilePath = FString()
+#endif
+	);
 
 	TUniquePtr<IFileHandle> FileHandle;
 	uint64 FileSize = 0;
+#if WITH_EDITOR
+	FString OwnedShadowFilePath;
+#endif
 	FCriticalSection ReadLock;
 };
 

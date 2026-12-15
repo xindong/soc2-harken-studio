@@ -279,6 +279,66 @@ void FHarkenUfsSpec::Define()
 			TestFalse(TEXT("empty file fails"), FHarkenUfsByteSource::Open(EmptyFile, Error).IsValid());
 			TestFalse(TEXT("empty file error populated"), Error.IsEmpty());
 		});
+
+#if WITH_EDITOR
+		It("shadows loose editor files so source can be overwritten or deleted while byte source stays immutable", [this]()
+		{
+			const FString SourcePath = FPaths::Combine(TempRoot, TEXT("shadow_source.bin"));
+			constexpr int32 FileLength = 80 * 1024;
+			TArray<uint8> OriginalBytes;
+			OriginalBytes.SetNumUninitialized(FileLength);
+			for (int32 Index = 0; Index < FileLength; ++Index)
+			{
+				OriginalBytes[Index] = static_cast<uint8>((Index * 13 + 5) & 0xFF);
+			}
+			TestTrue(TEXT("wrote original fixture"), FFileHelper::SaveArrayToFile(OriginalBytes, *SourcePath));
+
+			FString Error;
+			TUniquePtr<FHarkenUfsByteSource> Source = FHarkenUfsByteSource::Open(SourcePath, Error);
+			if (!TestTrue(TEXT("opened editor shadowed UFS byte source"), Source.IsValid()))
+			{
+				AddError(Error);
+				return;
+			}
+			const FString ShadowPath = Source->GetOwnedShadowFilePathForTests();
+			TestFalse(TEXT("editor byte source owns a shadow file path"), ShadowPath.IsEmpty());
+			TestTrue(TEXT("shadow file exists on disk while byte source is open"), IFileManager::Get().FileExists(*ShadowPath));
+
+			// Overwrite the original loose file while Source is still open (must succeed on Windows too).
+			TArray<uint8> MutatedBytes;
+			MutatedBytes.Init(0xEE, FileLength);
+			TestTrue(TEXT("overwrote original file while byte source is open"),
+				FFileHelper::SaveArrayToFile(MutatedBytes, *SourcePath));
+
+			const VnByteSourceDescV1 Desc = Source->MakeDesc();
+			VnReadCancellationViewV1 ActiveView{};
+			ActiveView.structSize = sizeof(ActiveView);
+			ActiveView.isCancelled = &NeverCancelled;
+
+			TArray<uint8> ReadBack;
+			ReadBack.SetNumZeroed(FileLength);
+			uint32 BytesRead = 0;
+			TestEqual(TEXT("read after source overwrite succeeded"),
+				Desc.readAt(Desc.userData, 0, ReadBack.GetData(), FileLength, &BytesRead, &ActiveView), VN_BYTE_READ_OK);
+			TestEqual(TEXT("read exact byte length"), BytesRead, static_cast<uint32>(FileLength));
+			TestEqual(TEXT("shadowed byte source remains immutable after source overwrite"),
+				FMemory::Memcmp(ReadBack.GetData(), OriginalBytes.GetData(), FileLength), 0);
+
+			// Delete the original loose file while Source is still open (must succeed on Windows too).
+			TestTrue(TEXT("deleted original file while byte source is open"), IFileManager::Get().Delete(*SourcePath));
+
+			FMemory::Memzero(ReadBack.GetData(), FileLength);
+			BytesRead = 0;
+			TestEqual(TEXT("read after source deletion succeeded"),
+				Desc.readAt(Desc.userData, 0, ReadBack.GetData(), FileLength, &BytesRead, &ActiveView), VN_BYTE_READ_OK);
+			TestEqual(TEXT("shadowed byte source remains readable and immutable after source deletion"),
+				FMemory::Memcmp(ReadBack.GetData(), OriginalBytes.GetData(), FileLength), 0);
+
+			// Destroying the byte source immediately closes its handle and deletes the shadow copy.
+			Source.Reset();
+			TestFalse(TEXT("shadow file deleted on byte source destruction"), IFileManager::Get().FileExists(*ShadowPath));
+		});
+#endif // WITH_EDITOR
 	});
 
 	Describe("UHarkenSubsystem pre-playback validation and stream sources", [this]()

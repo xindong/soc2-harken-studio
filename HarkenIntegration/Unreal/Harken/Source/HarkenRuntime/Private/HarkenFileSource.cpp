@@ -6,9 +6,27 @@
 #include "Misc/ScopeLock.h"
 #include "Misc/SecureHash.h"
 
+#if WITH_EDITOR
+#include "HAL/PlatformProcess.h"
+#include "Misc/Guid.h"
+#endif
+
 namespace
 {
 constexpr uint32 kUfsReadChunkBytes = 64u * 1024u;
+
+#if WITH_EDITOR
+FString GetShadowRootDirectory()
+{
+	return FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("HarkenHotReloadShadow")));
+}
+
+FString GetCurrentProcessShadowDirectory()
+{
+	return FPaths::Combine(GetShadowRootDirectory(),
+		FString::Printf(TEXT("pid_%u"), FPlatformProcess::GetCurrentProcessId()));
+}
+#endif
 
 bool IsCancelled(const VnReadCancellationViewV1* Cancellation)
 {
@@ -34,11 +52,82 @@ bool ContainsParentTraversal(const FString& NormalizedRelativePath)
 }
 }
 
-FHarkenUfsByteSource::FHarkenUfsByteSource(TUniquePtr<IFileHandle> InHandle, uint64 InFileSize)
+FHarkenUfsByteSource::FHarkenUfsByteSource(TUniquePtr<IFileHandle> InHandle, uint64 InFileSize
+#if WITH_EDITOR
+	, FString InOwnedShadowFilePath
+#endif
+)
 	: FileHandle(MoveTemp(InHandle))
 	, FileSize(InFileSize)
+#if WITH_EDITOR
+	, OwnedShadowFilePath(MoveTemp(InOwnedShadowFilePath))
+#endif
 {
 }
+
+FHarkenUfsByteSource::~FHarkenUfsByteSource()
+{
+	// Close the OS file handle before unlinking any editor shadow copy (required on Windows).
+	FileHandle.Reset();
+#if WITH_EDITOR
+	if (!OwnedShadowFilePath.IsEmpty())
+	{
+		IPlatformFile::GetPlatformPhysical().DeleteFile(*OwnedShadowFilePath);
+		OwnedShadowFilePath.Reset();
+	}
+#endif
+}
+
+#if WITH_EDITOR
+void FHarkenUfsByteSource::CleanupStaleShadowFiles(bool bRemoveCurrentProcessDir)
+{
+	IPlatformFile& PhysicalFile = IPlatformFile::GetPlatformPhysical();
+	const FString ShadowRoot = GetShadowRootDirectory();
+	if (!PhysicalFile.DirectoryExists(*ShadowRoot))
+	{
+		return;
+	}
+
+	const uint32 CurrentPid = FPlatformProcess::GetCurrentProcessId();
+	TArray<FString> DirsToDelete;
+	PhysicalFile.IterateDirectory(*ShadowRoot, [&](const TCHAR* FilenameOrDirectory, bool bIsDirectory)
+	{
+		if (!bIsDirectory)
+		{
+			return true;
+		}
+		const FString DirPath(FilenameOrDirectory);
+		const FString DirName = FPaths::GetCleanFilename(DirPath);
+		if (!DirName.StartsWith(TEXT("pid_")))
+		{
+			return true;
+		}
+		const FString PidText = DirName.RightChop(4);
+		if (!PidText.IsNumeric())
+		{
+			return true;
+		}
+		const uint32 Pid = static_cast<uint32>(FCString::Strtoui64(*PidText, nullptr, 10));
+		if (Pid == CurrentPid)
+		{
+			if (bRemoveCurrentProcessDir)
+			{
+				DirsToDelete.Add(DirPath);
+			}
+		}
+		else if (Pid != 0 && !FPlatformProcess::IsApplicationRunning(Pid))
+		{
+			DirsToDelete.Add(DirPath);
+		}
+		return true;
+	});
+
+	for (const FString& DirPath : DirsToDelete)
+	{
+		PhysicalFile.DeleteDirectoryRecursively(*DirPath);
+	}
+}
+#endif
 
 TUniquePtr<FHarkenUfsByteSource> FHarkenUfsByteSource::Open(const FString& VirtualPath, FString& OutError)
 {
@@ -61,6 +150,70 @@ TUniquePtr<FHarkenUfsByteSource> FHarkenUfsByteSource::Open(const FString& Virtu
 		OutError = FString::Printf(TEXT("UFS file %s is empty or has an invalid size."), *VirtualPath);
 		return nullptr;
 	}
+
+#if WITH_EDITOR
+	// In Editor builds, loose on-disk files are shadow-copied into a per-source immutable file under
+	// Saved/HarkenHotReloadShadow/pid_<PID>/ so:
+	//   1. Published/ files are never held open (preventing Windows FILE_SHARE_READ write/delete locks
+	//      when Studio republishes during PIE hot-reload).
+	//   2. Live voices draining from a retired byte source always read immutable bytes without tearing.
+	// Packaged builds (WITH_EDITOR == 0) read directly from Pak/UFS with zero shadow I/O.
+	IPlatformFile& PhysicalFile = IPlatformFile::GetPlatformPhysical();
+	const FString FullPhysicalPath = FPaths::ConvertRelativePathToFull(VirtualPath);
+	if (PhysicalFile.FileExists(*FullPhysicalPath))
+	{
+		const FString ShadowDir = GetCurrentProcessShadowDirectory();
+		if (!PhysicalFile.CreateDirectoryTree(*ShadowDir))
+		{
+			OutError = FString::Printf(TEXT("Cannot create Harken editor shadow directory %s."), *ShadowDir);
+			return nullptr;
+		}
+
+		const FString CleanName = FPaths::GetCleanFilename(FullPhysicalPath);
+		const FString ShadowPath = FPaths::Combine(
+			ShadowDir,
+			FString::Printf(TEXT("%s_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits), *CleanName));
+
+		TUniquePtr<IFileHandle> WriteHandle(PhysicalFile.OpenWrite(*ShadowPath));
+		if (!WriteHandle.IsValid())
+		{
+			OutError = FString::Printf(TEXT("Cannot create Harken editor shadow copy %s."), *ShadowPath);
+			return nullptr;
+		}
+
+		TArray<uint8> CopyBuffer;
+		CopyBuffer.SetNumUninitialized(static_cast<int32>(FMath::Min<int64>(Size, static_cast<int64>(kUfsReadChunkBytes))));
+		int64 Offset = 0;
+		while (Offset < Size)
+		{
+			const int64 Chunk = FMath::Min<int64>(Size - Offset, static_cast<int64>(kUfsReadChunkBytes));
+			if (!Handle->ReadAt(CopyBuffer.GetData(), Chunk, Offset) ||
+				!WriteHandle->Write(CopyBuffer.GetData(), Chunk))
+			{
+				WriteHandle.Reset();
+				PhysicalFile.DeleteFile(*ShadowPath);
+				OutError = FString::Printf(TEXT("Failed to copy %s into editor shadow file %s."), *VirtualPath, *ShadowPath);
+				return nullptr;
+			}
+			Offset += Chunk;
+		}
+		WriteHandle.Reset();
+		// Release the source file handle immediately so Studio/Windows can overwrite or delete VirtualPath freely.
+		Handle.Reset();
+
+		TUniquePtr<IFileHandle> ShadowReadHandle(PhysicalFile.OpenRead(*ShadowPath));
+		if (!ShadowReadHandle.IsValid() || ShadowReadHandle->Size() != Size)
+		{
+			ShadowReadHandle.Reset();
+			PhysicalFile.DeleteFile(*ShadowPath);
+			OutError = FString::Printf(TEXT("Failed to open editor shadow copy %s."), *ShadowPath);
+			return nullptr;
+		}
+		return TUniquePtr<FHarkenUfsByteSource>(
+			new FHarkenUfsByteSource(MoveTemp(ShadowReadHandle), static_cast<uint64>(Size), ShadowPath));
+	}
+#endif
+
 	return TUniquePtr<FHarkenUfsByteSource>(new FHarkenUfsByteSource(MoveTemp(Handle), static_cast<uint64>(Size)));
 }
 
