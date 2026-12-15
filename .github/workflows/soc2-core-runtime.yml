@@ -1,0 +1,28 @@
+name: Core Runtime (soc2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build-channel:
+        description: 'Runtime build channel passed to core-artifact.yml'
+        type: choice
+        default: dev
+        options:
+          - dev
+          - stable
+          - beta
+          - nightly
+
+concurrency:
+  group: soc2-core-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  core-runtime:
+    name: Build Core Runtime artifacts
+    uses: ./.github/workflows/core-artifact.yml
+    with:
+      build-channel: ${{ inputs.build-channel }}
