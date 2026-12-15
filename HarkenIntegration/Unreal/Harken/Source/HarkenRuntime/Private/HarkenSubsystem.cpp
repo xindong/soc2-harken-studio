@@ -1832,6 +1832,10 @@ bool UHarkenSubsystem::ApplyHotReloadInspectedDirectory(const FHarkenInspectedDi
 
 	if (Identity.Equals(ContentIdentity, ESearchCase::CaseSensitive))
 	{
+		if (!LastHotReloadError.IsEmpty() && LastError == LastHotReloadError)
+		{
+			LastError.Reset();
+		}
 		LastHotReloadError.Reset();
 		return true;
 	}
@@ -1866,6 +1870,10 @@ bool UHarkenSubsystem::ApplyHotReloadInspectedDirectory(const FHarkenInspectedDi
 		PendingDeferredHotReloadGeneration = Generation;
 		PendingDeferredHotReloadDirectory = ContentVirtualDirectory;
 		OutDeferred = true;
+		if (!LastHotReloadError.IsEmpty() && LastError == LastHotReloadError)
+		{
+			LastError.Reset();
+		}
 		LastHotReloadError.Reset();
 		UE_LOG(LogHarken, Log,
 			TEXT("Deferred Harken hot-reload (%s) until %d lease(s) and live firings finish; keeping revision %lld active."),

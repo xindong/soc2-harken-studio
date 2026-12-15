@@ -1142,9 +1142,15 @@ void FHarkenContentSpec::Define()
 			TestTrue(TEXT("previous firing remains queryable after failed hot-reload"),
 				Subsystem->IsActionFiringActive(Firing));
 
-			// Restore PlayRain.bytes.
+			// Restore PlayRain.bytes and verify no-op recovery clears the stale hot-reload error from LastError too.
 			TestTrue(TEXT("restored PlayRain.bytes"),
 				IFileManager::Get().Copy(*PlayRainBytesPath, *FPaths::Combine(SourceFullDir, TEXT("PlayRain.bytes"))) == COPY_OK);
+			bDeferred = false;
+			TestTrue(TEXT("no-op hot-reload after restoring corrupt pack succeeds"),
+				Subsystem->HotReloadActivePackDirectory(Error, &bDeferred));
+			TestFalse(TEXT("no-op recovery hot-reload is not deferred"), bDeferred);
+			TestTrue(TEXT("no-op recovery clears LastHotReloadError"), Subsystem->GetLastHotReloadError().IsEmpty());
+			TestTrue(TEXT("no-op recovery clears stale hot-reload LastError"), Subsystem->GetLastError().IsEmpty());
 
 			// 3. Removing an active pack while lease + live firing are active defers hot-reload until idle.
 			const FString StopRainBytesPath = FPaths::Combine(HotReloadTempDir, TEXT("StopRain.bytes"));
