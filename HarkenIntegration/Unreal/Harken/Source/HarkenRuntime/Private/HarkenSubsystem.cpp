@@ -99,29 +99,14 @@ bool TryRemapPublicationDirectoryForCurrentPlatform(const UHarkenPack* Pack, FSt
 	{
 		return false;
 	}
-	FString Normalized = OutDirectory;
-	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
-	while (Normalized.EndsWith(TEXT("/")))
-	{
-		Normalized.LeftChopInline(1);
-	}
-	const FString AssetPlatform = Pack->Platform.TrimStartAndEnd();
-	const FString Language = Pack->Language.TrimStartAndEnd();
-	const FString Suffix = Language.IsEmpty()
-		? (TEXT("/") + AssetPlatform)
-		: (TEXT("/") + AssetPlatform + TEXT("/") + Language);
-	if (!Normalized.EndsWith(Suffix, ESearchCase::IgnoreCase))
-	{
-		return false;
-	}
-	const FString Root = Normalized.Left(Normalized.Len() - Suffix.Len());
-	if (Root.IsEmpty())
-	{
-		return false;
-	}
-	FString ResolveErr;
-	return HarkenPackInspection::ResolvePublicationDirectory(
-		Root, UHarkenSubsystem::GetDefaultPlatformDirectoryName(), Language, OutDirectory, ResolveErr);
+	FString RemapError;
+	return HarkenPackInspection::RemapPublicationDirectoryForPlatform(
+		Pack->PublicationDirectory,
+		Pack->Platform,
+		Pack->Language,
+		UHarkenSubsystem::GetDefaultPlatformDirectoryName(),
+		OutDirectory,
+		RemapError);
 }
 
 VnObjectId ToNativeObjectId(const FHarkenObjectId& Id)
@@ -367,6 +352,15 @@ void UHarkenSubsystem::ResetActiveContentMetadata()
 	ActiveVariableIds.Empty();
 	bContentManagedByLeases = false;
 	bPendingUnloadWhenIdle = false;
+#if WITH_EDITOR
+	InvalidateHotReload();
+	ActiveInspectionCache.Reset();
+	bPendingDeferredHotReload = false;
+	PendingDeferredHotReloadGeneration = 0;
+	PendingDeferredHotReloadDirectory.Reset();
+	LastHotReloadError.Reset();
+	HotReloadCount = 0;
+#endif
 }
 
 bool UHarkenSubsystem::StartSession(FString& OutError)
@@ -1190,6 +1184,28 @@ void UHarkenSubsystem::RunMaintenancePass()
 			UE_LOG(LogHarken, Warning, TEXT("Deferred content unload failed: %s"), *UnloadError);
 		}
 	}
+#if WITH_EDITOR
+	if (bPendingDeferredHotReload &&
+		PendingDeferredHotReloadGeneration == Generation &&
+		ContentState == EHarkenContentState::Ready &&
+		TrackedLeases.IsEmpty() &&
+		!HasLiveFirings())
+	{
+		const FString DeferredDir = PendingDeferredHotReloadDirectory;
+		bPendingDeferredHotReload = false;
+		PendingDeferredHotReloadGeneration = 0;
+		PendingDeferredHotReloadDirectory.Reset();
+		if (DeferredDir.Equals(ContentVirtualDirectory, ESearchCase::IgnoreCase))
+		{
+			FString DeferredError;
+			bool bStillDeferred = false;
+			if (!HotReloadActivePackDirectory(DeferredError, &bStillDeferred))
+			{
+				UE_LOG(LogHarken, Warning, TEXT("Deferred Harken hot-reload failed: %s"), *DeferredError);
+			}
+		}
+	}
+#endif
 }
 
 bool UHarkenSubsystem::Tick(float DeltaSeconds)
@@ -1434,6 +1450,9 @@ void UHarkenSubsystem::InvalidateActivation()
 		ActivationAbandoned->store(true);
 		ActivationAbandoned.Reset();
 	}
+#if WITH_EDITOR
+	InvalidateHotReload();
+#endif
 }
 
 void UHarkenSubsystem::CancelContentActivation()
@@ -1616,9 +1635,422 @@ bool UHarkenSubsystem::ActivateInspectedDirectory(const FHarkenInspectedDirector
 	}
 	bPendingUnloadWhenIdle = false;
 	ContentState = EHarkenContentState::Ready;
+#if WITH_EDITOR
+	UpdateInspectionCache(Inspected);
+#endif
 	RefreshOutputGate();
 	return true;
 }
+
+#if WITH_EDITOR
+void UHarkenSubsystem::InvalidateHotReload()
+{
+	++HotReloadToken;
+	if (HotReloadAbandoned.IsValid())
+	{
+		HotReloadAbandoned->store(true);
+		HotReloadAbandoned.Reset();
+	}
+}
+
+void UHarkenSubsystem::UpdateInspectionCache(const FHarkenInspectedDirectory& Inspected)
+{
+	TUniquePtr<FHarkenPackReuseCache> Cache = MakeUnique<FHarkenPackReuseCache>();
+	Cache->ProjectId = Inspected.ProjectId;
+	Cache->InitPackStableId = Inspected.InitPackStableId;
+	Cache->InitContentHash = Inspected.InitContentHash;
+	Cache->Variables = Inspected.Variables;
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+	{
+		FHarkenInspectedPack Copy = Pack;
+		Copy.bUnchangedFromCache = false;
+		Cache->PacksByLowerFileName.Add(Copy.PackFileName.ToLower(), MoveTemp(Copy));
+	}
+	ActiveInspectionCache = MoveTemp(Cache);
+}
+
+FString UHarkenSubsystem::GetActiveContentVirtualDirectory() const
+{
+	if ((State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended) &&
+		ContentState == EHarkenContentState::Ready &&
+		ActiveInitHandle != 0)
+	{
+		return ContentVirtualDirectory;
+	}
+	return FString();
+}
+
+bool UHarkenSubsystem::HotReloadActivePackDirectory(FString& OutError, bool* OutDeferred)
+{
+	OutError.Reset();
+	if (OutDeferred != nullptr)
+	{
+		*OutDeferred = false;
+	}
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (ContentState != EHarkenContentState::Ready || ActiveInitHandle == 0 || ContentVirtualDirectory.IsEmpty())
+	{
+		OutError = TEXT("No active Harken pack set is loaded to hot-reload.");
+		return false;
+	}
+
+	InvalidateHotReload();
+	RunMaintenancePass();
+	if (ContentState != EHarkenContentState::Ready || ActiveInitHandle == 0 || ContentVirtualDirectory.IsEmpty())
+	{
+		OutError = TEXT("No active Harken pack set is loaded to hot-reload.");
+		return false;
+	}
+
+	FHarkenInspectedDirectory Inspected;
+	if (!HarkenPackInspection::InspectDirectory(
+			ContentDirectory, Inspected, OutError, nullptr, ActiveInspectionCache.Get()))
+	{
+		LastHotReloadError = OutError;
+		LastError = OutError;
+		UE_LOG(LogHarken, Error, TEXT("Harken hot-reload inspection failed (previous pack set rev %lld retained): %s"),
+			static_cast<long long>(ActiveSetRevision), *OutError);
+		ContentHotReloadedDelegate.Broadcast(false, false, OutError);
+		return false;
+	}
+
+	bool bDeferred = false;
+	const bool bSucceeded = ApplyHotReloadInspectedDirectory(Inspected, bDeferred, OutError);
+	if (OutDeferred != nullptr)
+	{
+		*OutDeferred = bDeferred;
+	}
+	ContentHotReloadedDelegate.Broadcast(bSucceeded, bDeferred, bSucceeded ? FString() : OutError);
+	return bSucceeded;
+}
+
+bool UHarkenSubsystem::HotReloadActivePackDirectoryAsync(FString& OutError)
+{
+	OutError.Reset();
+	if (!RequireRunning(OutError))
+	{
+		return false;
+	}
+	if (ContentState != EHarkenContentState::Ready || ActiveInitHandle == 0 || ContentDirectory.IsEmpty())
+	{
+		OutError = TEXT("No active Harken pack set is loaded to hot-reload.");
+		return false;
+	}
+
+	InvalidateHotReload();
+	const uint32 Token = HotReloadToken;
+	const int32 RequestGeneration = Generation;
+	const FString TargetRequestDirectory = ContentDirectory;
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> Abandoned = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	HotReloadAbandoned = Abandoned;
+
+	TSharedPtr<FHarkenPackReuseCache, ESPMode::ThreadSafe> CacheCopy;
+	if (ActiveInspectionCache.IsValid())
+	{
+		CacheCopy = MakeShared<FHarkenPackReuseCache, ESPMode::ThreadSafe>(*ActiveInspectionCache);
+	}
+
+	TWeakObjectPtr<UHarkenSubsystem> WeakThis(this);
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask,
+		[WeakThis, TargetRequestDirectory, Token, RequestGeneration, Abandoned, CacheCopy]()
+		{
+			FHarkenInspectedDirectory Inspected;
+			FString PrepareError;
+			const bool bPrepared = HarkenPackInspection::InspectDirectory(
+				TargetRequestDirectory, Inspected, PrepareError, Abandoned.Get(), CacheCopy.Get());
+			AsyncTask(ENamedThreads::GameThread,
+				[WeakThis, bPrepared, Inspected = MoveTemp(Inspected), PrepareError = MoveTemp(PrepareError), Token, RequestGeneration]() mutable
+				{
+					UHarkenSubsystem* Subsystem = WeakThis.Get();
+					if (Subsystem == nullptr || Subsystem->Generation != RequestGeneration || Subsystem->HotReloadToken != Token)
+					{
+						return;
+					}
+					Subsystem->FinishAsyncHotReload(bPrepared, MoveTemp(Inspected), MoveTemp(PrepareError));
+				});
+		});
+	return true;
+}
+
+void UHarkenSubsystem::FinishAsyncHotReload(bool bPrepared, FHarkenInspectedDirectory Inspected, FString PrepareError)
+{
+	HotReloadAbandoned.Reset();
+	if ((State != EHarkenSessionState::Running && State != EHarkenSessionState::Suspended) ||
+		ContentState != EHarkenContentState::Ready || ActiveInitHandle == 0)
+	{
+		return;
+	}
+
+	if (!bPrepared)
+	{
+		LastHotReloadError = PrepareError;
+		LastError = PrepareError;
+		UE_LOG(LogHarken, Error, TEXT("Harken async hot-reload failed (previous pack set rev %lld retained): %s"),
+			static_cast<long long>(ActiveSetRevision), *PrepareError);
+		ContentHotReloadedDelegate.Broadcast(false, false, PrepareError);
+		return;
+	}
+
+	bool bDeferred = false;
+	FString ApplyError;
+	const bool bSucceeded = ApplyHotReloadInspectedDirectory(Inspected, bDeferred, ApplyError);
+	ContentHotReloadedDelegate.Broadcast(bSucceeded, bDeferred, bSucceeded ? FString() : ApplyError);
+}
+
+bool UHarkenSubsystem::ApplyHotReloadInspectedDirectory(const FHarkenInspectedDirectory& Inspected,
+	bool& OutDeferred, FString& OutError)
+{
+	OutDeferred = false;
+	OutError.Reset();
+
+	if ((State != EHarkenSessionState::Running && State != EHarkenSessionState::Suspended) ||
+		ContentState != EHarkenContentState::Ready || ActiveInitHandle == 0 || Native == nullptr)
+	{
+		OutError = TEXT("No active Harken pack set is loaded to hot-reload.");
+		return false;
+	}
+
+	if (!Inspected.VirtualDirectory.Equals(ContentVirtualDirectory, ESearchCase::IgnoreCase))
+	{
+		OutError = FString::Printf(
+			TEXT("Hot-reload directory '%s' does not match active content directory '%s'."),
+			*Inspected.VirtualDirectory, *ContentVirtualDirectory);
+		LastHotReloadError = OutError;
+		LastError = OutError;
+		return false;
+	}
+
+	FString Identity;
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+	{
+		Identity += FString::Printf(TEXT("%s%016llx:%s"), Identity.IsEmpty() ? TEXT("") : TEXT(","),
+			static_cast<unsigned long long>(Pack.PackStableId), *Pack.Digest);
+	}
+
+	if (Identity.Equals(ContentIdentity, ESearchCase::CaseSensitive))
+	{
+		LastHotReloadError.Reset();
+		return true;
+	}
+
+	ReapAutoFirings();
+	CleanupStaleOwners();
+	const bool bHasActiveUsers = (!TrackedLeases.IsEmpty() || HasLiveFirings());
+
+	// Check whether any active pack is being removed or InitPackStableId changed.
+	const bool bInitIdentityChanged = (ActiveInitPackStableId != Inspected.InitPackStableId);
+	bool bRemovesActivePack = false;
+	if (!bInitIdentityChanged)
+	{
+		TSet<uint64> IncomingStableIds;
+		for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+		{
+			IncomingStableIds.Add(Pack.PackStableId);
+		}
+		for (const TPair<uint64, uint64>& ActiveMember : ActiveMemberHandles)
+		{
+			if (!IncomingStableIds.Contains(ActiveMember.Key))
+			{
+				bRemovesActivePack = true;
+				break;
+			}
+		}
+	}
+
+	if ((bInitIdentityChanged || bRemovesActivePack) && bHasActiveUsers)
+	{
+		bPendingDeferredHotReload = true;
+		PendingDeferredHotReloadGeneration = Generation;
+		PendingDeferredHotReloadDirectory = ContentVirtualDirectory;
+		OutDeferred = true;
+		LastHotReloadError.Reset();
+		UE_LOG(LogHarken, Log,
+			TEXT("Deferred Harken hot-reload (%s) until %d lease(s) and live firings finish; keeping revision %lld active."),
+			bInitIdentityChanged ? TEXT("Init identity changed") : TEXT("pack removed"),
+			TrackedLeases.Num(),
+			static_cast<long long>(ActiveSetRevision));
+		return true;
+	}
+
+	if (bInitIdentityChanged)
+	{
+		// Safe because bHasActiveUsers is false; unload old Init then activate new set.
+		if (!UnloadCanonicalPackSetInternal(OutError))
+		{
+			LastHotReloadError = OutError;
+			LastError = OutError;
+			UE_LOG(LogHarken, Error, TEXT("Harken hot-reload unload failed (previous pack set retained): %s"), *OutError);
+			return false;
+		}
+		const uint64 PriorRevision = ActiveSetRevision;
+		if (!ActivateInspectedDirectory(Inspected, OutError))
+		{
+			LastHotReloadError = OutError;
+			LastError = OutError;
+			return false;
+		}
+		++HotReloadCount;
+		LastHotReloadError.Reset();
+		UE_LOG(LogHarken, Log, TEXT("Hot-reloaded packs (new Init) from %s (revision %lld -> %lld)."),
+			*ContentDirectory, static_cast<long long>(PriorRevision), static_cast<long long>(ActiveSetRevision));
+		return true;
+	}
+
+	// Same InitPackStableId: replace changed/added members atomically via Vn_ActivateCanonicalPackSetV2
+	// using VN_PACK_MEMBER_KEEP for unchanged packs. Core retains resource tokens for any live voices
+	// until they drain, and if activation fails the existing active pack set remains completely intact.
+	TArray<VnCanonicalPackSetMemberV2> Members;
+	TArray<VnCanonicalPackSetMemberResultV1> Results;
+	TArray<TUniquePtr<FHarkenUfsByteSource>> OwnedSources;
+	TArray<VnByteSourceDescV1> SourceDescs;
+	Members.Reserve(Inspected.Packs.Num());
+	Results.Reserve(Inspected.Packs.Num());
+	OwnedSources.Reserve(Inspected.Packs.Num());
+	SourceDescs.Reserve(Inspected.Packs.Num());
+
+	int32 KeptCount = 0;
+	int32 ReplacedCount = 0;
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+	{
+		const uint64 ExpectedHandle = ActiveMemberHandles.FindRef(Pack.PackStableId);
+		VnCanonicalPackSetMemberV2 Member{};
+		Member.structSize = sizeof(Member);
+		Member.source.structSize = sizeof(Member.source);
+		Member.source.packStableId = Pack.PackStableId;
+		Member.source.expectedHandle = ExpectedHandle;
+		Member.source.packKind = Pack.bInit ? VN_CANONICAL_PACK_SET_MEMBER_INIT : VN_CANONICAL_PACK_SET_MEMBER_CONTENT;
+
+		if (Pack.bUnchangedFromCache && ExpectedHandle != 0)
+		{
+			Member.operation = VN_PACK_MEMBER_KEEP;
+			Member.source.flags = 0;
+			Member.source.providerUserData = nullptr;
+			++KeptCount;
+		}
+		else
+		{
+			TUniquePtr<FHarkenUfsByteSource> Source = FHarkenUfsByteSource::Open(Pack.VirtualPath, OutError);
+			if (!Source.IsValid())
+			{
+				LastHotReloadError = OutError;
+				LastError = OutError;
+				UE_LOG(LogHarken, Error, TEXT("Harken hot-reload failed to open %s (previous pack set rev %lld retained): %s"),
+					*Pack.VirtualPath, static_cast<long long>(ActiveSetRevision), *OutError);
+				return false;
+			}
+			if (Source->GetByteLength() != Pack.InspectedByteCount)
+			{
+				OutError = FString::Printf(TEXT("Pack file %s changed size between inspection (%llu) and hot-reload (%llu)."),
+					*Pack.VirtualPath,
+					static_cast<unsigned long long>(Pack.InspectedByteCount),
+					static_cast<unsigned long long>(Source->GetByteLength()));
+				LastHotReloadError = OutError;
+				LastError = OutError;
+				UE_LOG(LogHarken, Error, TEXT("Harken hot-reload aborted (previous pack set rev %lld retained): %s"),
+					static_cast<long long>(ActiveSetRevision), *OutError);
+				return false;
+			}
+			SourceDescs.Add(Source->MakeDesc());
+			OwnedSources.Add(MoveTemp(Source));
+			Member.operation = VN_PACK_MEMBER_CONTENT;
+			Member.source.flags = VN_CANONICAL_PACK_SET_MEMBER_BYTE_SOURCE;
+			Member.source.providerUserData = &SourceDescs.Last();
+			++ReplacedCount;
+		}
+
+		Members.Add(Member);
+		VnCanonicalPackSetMemberResultV1 Result{};
+		Result.structSize = sizeof(Result);
+		Results.Add(Result);
+	}
+
+	VnCanonicalPackSetActivationDescV2 Activation{};
+	Activation.structSize = sizeof(Activation);
+	Activation.expectedCurrentInitHandle = ActiveInitHandle;
+	Activation.baseSetRevision = ActiveSetRevision;
+	Activation.setRevision = ActiveSetRevision + 1;
+	Activation.memberCount = static_cast<uint32>(Members.Num());
+	Activation.memberStructSize = sizeof(VnCanonicalPackSetMemberV2);
+	Activation.members = Members.GetData();
+	Activation.outputMemberCapacity = static_cast<uint32>(Results.Num());
+	Activation.outputMemberStructSize = sizeof(VnCanonicalPackSetMemberResultV1);
+	Activation.outputMembers = Results.GetData();
+
+	VnCanonicalPackSetActivationReportV1 Report{};
+	Report.structSize = sizeof(Report);
+
+	VnResult Activated = VN_OK;
+	{
+		FScopeLock Lock(&HarkenCoreLock());
+		Activated = Native->ActivateCanonicalPackSet(&Activation, &Report);
+	}
+	if (Activated != VN_OK)
+	{
+		OutError = FString::Printf(TEXT("Hot-reloading %d packs from %s failed: %s."),
+			Members.Num(), *ContentDirectory, *DescribePackError(Native, Activated));
+		LastHotReloadError = OutError;
+		LastError = OutError;
+		UE_LOG(LogHarken, Error, TEXT("Harken hot-reload failed (previous pack set rev %lld retained): %s"),
+			static_cast<long long>(ActiveSetRevision), *OutError);
+		return false;
+	}
+
+	// Ownership transferred to Core on VN_OK; Core retains old pack resources until in-flight voices drain.
+	for (TUniquePtr<FHarkenUfsByteSource>& Source : OwnedSources)
+	{
+		(void)Source.Release();
+	}
+
+	const uint64 PriorRevision = ActiveSetRevision;
+	LastError.Reset();
+	LastHotReloadError.Reset();
+	bPendingDeferredHotReload = false;
+	PendingDeferredHotReloadGeneration = 0;
+	PendingDeferredHotReloadDirectory.Reset();
+	ContentIdentity = Identity;
+	ActiveProjectId = Inspected.ProjectId;
+	ActiveInitHandle = Report.initHandle;
+	ActiveInitPackStableId = Inspected.InitPackStableId;
+	ActiveSetRevision = Report.resultSetRevision;
+	ActiveMemberHandles.Empty();
+	for (const VnCanonicalPackSetMemberResultV1& MemberResult : Results)
+	{
+		ActiveMemberHandles.Add(MemberResult.packStableId, MemberResult.handle);
+	}
+	ActivePackContentHashes.Empty();
+	ActiveActionIds.Empty();
+	ActiveVariableIds.Empty();
+	for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+	{
+		ActivePackContentHashes.Add(Pack.PackStableId, Pack.ContentHash);
+		if (!Pack.bInit && Pack.RootActionId.IsValid())
+		{
+			ActiveActionIds.Add(Pack.RootActionId);
+		}
+	}
+	for (const FHarkenInspectedVariable& Variable : Inspected.Variables)
+	{
+		if (Variable.VariableId.IsValid())
+		{
+			ActiveVariableIds.Add(Variable.VariableId);
+		}
+	}
+	++HotReloadCount;
+	UpdateInspectionCache(Inspected);
+	RefreshOutputGate();
+	UE_LOG(LogHarken, Log,
+		TEXT("Hot-reloaded packs from %s (revision %lld -> %lld, %d kept, %d replaced/added)."),
+		*ContentDirectory,
+		static_cast<long long>(PriorRevision),
+		static_cast<long long>(ActiveSetRevision),
+		KeptCount,
+		ReplacedCount);
+	return true;
+}
+#endif // WITH_EDITOR
 
 bool UHarkenSubsystem::AcquirePackDirectoryLease(const UObject* OwnerContext, const FString& Directory,
 	FHarkenPackLeaseHandle& OutLease, FString& OutError)

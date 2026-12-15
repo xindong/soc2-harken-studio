@@ -6,10 +6,10 @@
 #include "HarkenFileSource.h"
 #include "HarkenNative.h"
 #include "HarkenSubsystem.h"
+#include "Misc/ConfigCacheIni.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
-#include "Misc/SecureHash.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -250,9 +250,197 @@ bool ResolvePublicationDirectory(const FString& RootDirectory,
 	return true;
 }
 
+FString MapUnrealPlatformToHarkenPlatform(const FString& PlatformName)
+{
+	const FString Trimmed = PlatformName.TrimStartAndEnd();
+	if (Trimmed.IsEmpty())
+	{
+		return UHarkenSubsystem::GetDefaultPlatformDirectoryName();
+	}
+	if (Trimmed.Equals(TEXT("Win64"), ESearchCase::IgnoreCase) ||
+		Trimmed.Equals(TEXT("Windows"), ESearchCase::IgnoreCase) ||
+		Trimmed.StartsWith(TEXT("Windows"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("Windows");
+	}
+	if (Trimmed.Equals(TEXT("Mac"), ESearchCase::IgnoreCase) ||
+		Trimmed.Equals(TEXT("macOS"), ESearchCase::IgnoreCase) ||
+		Trimmed.StartsWith(TEXT("Mac"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("macOS");
+	}
+	if (Trimmed.Equals(TEXT("Linux"), ESearchCase::IgnoreCase) ||
+		Trimmed.StartsWith(TEXT("Linux"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("Linux");
+	}
+	return Trimmed;
+}
+
+FString MapHarkenPlatformToUnrealIniPlatform(const FString& PlatformName)
+{
+	const FString Canonical = MapUnrealPlatformToHarkenPlatform(PlatformName);
+	if (Canonical.Equals(TEXT("Windows"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("Windows");
+	}
+	if (Canonical.Equals(TEXT("macOS"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("Mac");
+	}
+	if (Canonical.Equals(TEXT("Linux"), ESearchCase::IgnoreCase))
+	{
+		return TEXT("Linux");
+	}
+	return Canonical;
+}
+
+bool RemapPublicationDirectoryForPlatform(const FString& StoredPublicationDirectory,
+	const FString& AssetPlatform, const FString& Language, const FString& TargetPlatform,
+	FString& OutDirectory, FString& OutError)
+{
+	OutError.Reset();
+	OutDirectory = StoredPublicationDirectory.TrimStartAndEnd();
+	if (OutDirectory.IsEmpty())
+	{
+		OutError = TEXT("PublicationDirectory must not be empty.");
+		return false;
+	}
+
+	const FString CanonicalTarget = MapUnrealPlatformToHarkenPlatform(TargetPlatform);
+	const FString CanonicalAsset = AssetPlatform.TrimStartAndEnd().IsEmpty()
+		? FString()
+		: MapUnrealPlatformToHarkenPlatform(AssetPlatform);
+	if (CanonicalAsset.IsEmpty() || CanonicalAsset.Equals(CanonicalTarget, ESearchCase::IgnoreCase))
+	{
+		OutDirectory.ReplaceInline(TEXT("\\"), TEXT("/"));
+		while (OutDirectory.EndsWith(TEXT("/")))
+		{
+			OutDirectory.LeftChopInline(1);
+		}
+		return true;
+	}
+
+	FString Normalized = OutDirectory;
+	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
+	while (Normalized.EndsWith(TEXT("/")))
+	{
+		Normalized.LeftChopInline(1);
+	}
+
+	const FString TrimmedAssetPlatform = AssetPlatform.TrimStartAndEnd();
+	const FString TrimmedLanguage = Language.TrimStartAndEnd();
+	const FString Suffix = TrimmedLanguage.IsEmpty()
+		? (TEXT("/") + TrimmedAssetPlatform)
+		: (TEXT("/") + TrimmedAssetPlatform + TEXT("/") + TrimmedLanguage);
+	if (!Normalized.EndsWith(Suffix, ESearchCase::IgnoreCase))
+	{
+		OutError = FString::Printf(
+			TEXT("Cannot remap publication directory '%s' from platform '%s' to '%s' (expected trailing '%s')."),
+			*StoredPublicationDirectory, *TrimmedAssetPlatform, *CanonicalTarget, *Suffix);
+		return false;
+	}
+
+	const FString Root = Normalized.Left(Normalized.Len() - Suffix.Len());
+	if (Root.IsEmpty())
+	{
+		OutError = FString::Printf(
+			TEXT("Cannot remap publication directory '%s': missing root directory before '%s'."),
+			*StoredPublicationDirectory, *Suffix);
+		return false;
+	}
+
+	return ResolvePublicationDirectory(Root, CanonicalTarget, TrimmedLanguage, OutDirectory, OutError);
+}
+
+#if WITH_EDITOR
+bool IsDirectoryCoveredByUfsStagingConfig(const FString& ContentRelativeDirectory,
+	const FString& UnrealIniPlatformName, FString& OutError)
+{
+	OutError.Reset();
+	FString TargetRel = ContentRelativeDirectory.TrimStartAndEnd();
+	TargetRel.ReplaceInline(TEXT("\\"), TEXT("/"));
+	if (TargetRel.StartsWith(TEXT("/Game/"), ESearchCase::IgnoreCase))
+	{
+		TargetRel.RightChopInline(6);
+	}
+	while (TargetRel.StartsWith(TEXT("/")))
+	{
+		TargetRel.RightChopInline(1);
+	}
+	while (TargetRel.EndsWith(TEXT("/")))
+	{
+		TargetRel.LeftChopInline(1);
+	}
+	if (TargetRel.IsEmpty())
+	{
+		OutError = TEXT("Cannot verify UFS staging coverage for an empty directory.");
+		return false;
+	}
+
+	const FString IniPlatform = MapHarkenPlatformToUnrealIniPlatform(UnrealIniPlatformName);
+	FConfigCacheIni* PlatformConfig = FConfigCacheIni::ForPlatform(FName(*IniPlatform));
+	if (PlatformConfig == nullptr)
+	{
+		PlatformConfig = GConfig;
+	}
+	if (PlatformConfig == nullptr)
+	{
+		OutError = FString::Printf(TEXT("Unable to load Game.ini config for platform '%s'."), *IniPlatform);
+		return false;
+	}
+
+	TArray<FString> ConfiguredEntries;
+	PlatformConfig->GetArray(
+		TEXT("/Script/UnrealEd.ProjectPackagingSettings"),
+		TEXT("DirectoriesToAlwaysStageAsUFS"),
+		ConfiguredEntries,
+		GGameIni);
+
+	for (const FString& Entry : ConfiguredEntries)
+	{
+		FString StagedPath;
+		TArray<FString> Parts;
+		Entry.ParseIntoArray(Parts, TEXT("\""), false);
+		if (Parts.Num() == 3)
+		{
+			StagedPath = Parts[1];
+		}
+		else if (Parts.Num() == 1)
+		{
+			StagedPath = Parts[0];
+		}
+		StagedPath.ReplaceInline(TEXT("\\"), TEXT("/"));
+		while (StagedPath.StartsWith(TEXT("/")))
+		{
+			StagedPath.RightChopInline(1);
+		}
+		while (StagedPath.EndsWith(TEXT("/")))
+		{
+			StagedPath.LeftChopInline(1);
+		}
+		if (StagedPath.IsEmpty())
+		{
+			continue;
+		}
+		if (TargetRel.Equals(StagedPath, ESearchCase::IgnoreCase) ||
+			TargetRel.StartsWith(StagedPath + TEXT("/"), ESearchCase::IgnoreCase))
+		{
+			return true;
+		}
+	}
+
+	OutError = FString::Printf(
+		TEXT("Publication directory '%s' is not covered by [/Script/UnrealEd.ProjectPackagingSettings] DirectoriesToAlwaysStageAsUFS for platform '%s'."),
+		*TargetRel, *IniPlatform);
+	return false;
+}
+#endif
+
 bool InspectDirectory(const FString& Directory,
 	FHarkenInspectedDirectory& OutResult, FString& OutError,
-	const std::atomic<bool>* Abandoned)
+	const std::atomic<bool>* Abandoned,
+	const FHarkenPackReuseCache* ReuseCache)
 {
 	OutError.Reset();
 	OutResult = FHarkenInspectedDirectory();
@@ -324,9 +512,8 @@ bool InspectDirectory(const FString& Directory,
 		}
 	}
 
-	TArray<TArray<uint8>> PackBuffers;
+	// Phase 1: Validate all companion files and pairing before allocating any .bytes inspection buffer.
 	TMap<FHarkenObjectId, FCompanionVariableMeta> CompanionVariables;
-
 	for (const FString& PackKey : PackKeys)
 	{
 		if (Abandoned != nullptr && Abandoned->load())
@@ -356,20 +543,7 @@ bool InspectDirectory(const FString& Directory,
 		{
 			return false;
 		}
-
-		TArray<uint8> Bytes;
-		if (!HarkenFileSource::ReadFileBytes(Pack.VirtualPath, Bytes, OutError, Abandoned))
-		{
-			return false;
-		}
-		if (Bytes.IsEmpty())
-		{
-			OutError = FString::Printf(TEXT("Pack file %s is empty."), *Pack.VirtualPath);
-			return false;
-		}
-		Pack.InspectedByteCount = static_cast<uint64>(Bytes.Num());
 		OutResult.Packs.Add(MoveTemp(Pack));
-		PackBuffers.Add(MoveTemp(Bytes));
 	}
 
 	const int32 InitIndex = OutResult.Packs.IndexOfByPredicate([](const FHarkenInspectedPack& Pack) { return Pack.bInit; });
@@ -381,28 +555,103 @@ bool InspectDirectory(const FString& Directory,
 	if (InitIndex != 0)
 	{
 		OutResult.Packs.Swap(0, InitIndex);
-		PackBuffers.Swap(0, InitIndex);
 	}
 
-	// Inspect Init first (and extract variable/label facts), then inspect each content pack against Init.
+	auto MatchesCachedPack = [](const FHarkenInspectedPack& Candidate, const FHarkenInspectedPack& Cached) -> bool
+	{
+		return Candidate.bInit == Cached.bInit &&
+			Candidate.InspectedByteCount == Cached.InspectedByteCount &&
+			Candidate.Digest.Equals(Cached.Digest, ESearchCase::IgnoreCase) &&
+			Candidate.PackMetadataVersion == Cached.PackMetadataVersion &&
+			Candidate.RootActionId == Cached.RootActionId &&
+			Candidate.CompanionFileName.Equals(Cached.CompanionFileName, ESearchCase::IgnoreCase) &&
+			Candidate.DisplayName == Cached.DisplayName;
+	};
+
+	// Phase 2: Inspect Init.bytes (or reuse cached Init inspection via bounded 64 KiB streaming MD5).
+	TArray<uint8> InitBytes;
+	bool bInitReused = false;
 	TArray<VnPackVariableFactV1> VariableFacts;
 	TArray<VnPackLabelFactV1> LabelFacts;
 
-	for (int32 Index = 0; Index < OutResult.Packs.Num(); ++Index)
+	FHarkenInspectedPack& InitPack = OutResult.Packs[0];
+	if (ReuseCache != nullptr && ReuseCache->InitPackStableId != 0)
 	{
-		FHarkenInspectedPack& Pack = OutResult.Packs[Index];
-		const TArray<uint8>& PackBytes = PackBuffers[Index];
-		const TArray<uint8>& InitBytes = PackBuffers[0];
+		const FString LowerInitName = InitPack.PackFileName.ToLower();
+		if (const FHarkenInspectedPack* CachedInit = ReuseCache->PacksByLowerFileName.Find(LowerInitName))
+		{
+			uint64 StreamedByteCount = 0;
+			FString StreamedDigest;
+			if (!HarkenFileSource::ComputeFileDigest(InitPack.VirtualPath, StreamedByteCount, StreamedDigest, OutError, Abandoned))
+			{
+				return false;
+			}
+			if (StreamedByteCount == 0)
+			{
+				OutError = FString::Printf(TEXT("Pack file %s is empty."), *InitPack.VirtualPath);
+				return false;
+			}
+			InitPack.InspectedByteCount = StreamedByteCount;
+			InitPack.Digest = MoveTemp(StreamedDigest);
+			if (MatchesCachedPack(InitPack, *CachedInit) &&
+				CachedInit->PackStableId == ReuseCache->InitPackStableId &&
+				CachedInit->ContentHash == ReuseCache->InitContentHash)
+			{
+				InitPack.ProjectId = CachedInit->ProjectId;
+				InitPack.PackStableId = CachedInit->PackStableId;
+				InitPack.InitPackStableId = CachedInit->InitPackStableId;
+				InitPack.ContentRevision = CachedInit->ContentRevision;
+				InitPack.ContentHash = CachedInit->ContentHash;
+				InitPack.InitContentHash = CachedInit->InitContentHash;
+				InitPack.bUnchangedFromCache = true;
+				OutResult.ProjectId = InitPack.ProjectId;
+				OutResult.InitPackStableId = InitPack.PackStableId;
+				OutResult.InitContentHash = InitPack.ContentHash;
+				bInitReused = true;
+			}
+		}
+	}
+
+	auto LoadInitBytesIfNeeded = [&]() -> bool
+	{
+		if (!InitBytes.IsEmpty())
+		{
+			return true;
+		}
+		FString ReadDigest;
+		if (!HarkenFileSource::ReadFileBytesAndDigest(InitPack.VirtualPath, InitBytes, ReadDigest, OutError, Abandoned))
+		{
+			return false;
+		}
+		if (InitBytes.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Pack file %s is empty."), *InitPack.VirtualPath);
+			return false;
+		}
+		if (InitPack.InspectedByteCount != 0 &&
+			(static_cast<uint64>(InitBytes.Num()) != InitPack.InspectedByteCount ||
+			 !ReadDigest.Equals(InitPack.Digest, ESearchCase::IgnoreCase)))
+		{
+			OutError = FString::Printf(TEXT("Pack file %s changed during inspection."), *InitPack.VirtualPath);
+			return false;
+		}
+		InitPack.InspectedByteCount = static_cast<uint64>(InitBytes.Num());
+		InitPack.Digest = MoveTemp(ReadDigest);
+		OutResult.PeakInspectBufferBytes = FMath::Max(OutResult.PeakInspectBufferBytes, static_cast<uint64>(InitBytes.Num()));
+		return true;
+	};
+
+	if (!bInitReused)
+	{
+		if (!LoadInitBytesIfNeeded())
+		{
+			return false;
+		}
 
 		VnPackInspectDescV1 Inspect{};
 		Inspect.structSize = sizeof(Inspect);
-		Inspect.pack = MakeSpan(PackBytes);
-		if (!Pack.bInit)
-		{
-			Inspect.init = MakeSpan(InitBytes);
-			Inspect.rootActionId = ToNativeId(Pack.RootActionId);
-		}
-		Inspect.maxInputBytes = static_cast<uint64>(PackBytes.Num()) + static_cast<uint64>(InitBytes.Num()) + 4096;
+		Inspect.pack = MakeSpan(InitBytes);
+		Inspect.maxInputBytes = static_cast<uint64>(InitBytes.Num()) + 4096;
 
 		VnPackInspectReportV1 Report{};
 		Report.structSize = sizeof(Report);
@@ -412,7 +661,6 @@ bool InspectDirectory(const FString& Directory,
 			HarkenInspectionsInProgress().fetch_add(1);
 			ON_SCOPE_EXIT { HarkenInspectionsInProgress().fetch_sub(1); };
 			{
-				// Held per pack so the update thread can run between packs.
 				FScopeLock Lock(&HarkenCoreLock());
 				if (Abandoned != nullptr && Abandoned->load())
 				{
@@ -420,7 +668,7 @@ bool InspectDirectory(const FString& Directory,
 					return false;
 				}
 				Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
-				if (Inspected == VN_OK && Pack.bInit && (Report.variableCount > 0 || Report.labelCount > 0))
+				if (Inspected == VN_OK && (Report.variableCount > 0 || Report.labelCount > 0))
 				{
 					VariableFacts.SetNumZeroed(static_cast<int32>(Report.variableCount));
 					LabelFacts.SetNumZeroed(static_cast<int32>(Report.labelCount));
@@ -442,97 +690,225 @@ bool InspectDirectory(const FString& Directory,
 		if (Inspected != VN_OK)
 		{
 			OutError = FString::Printf(TEXT("Inspecting %s failed: %s."),
+				*InitPack.VirtualPath, *DescribeInspectPackError(Native, Inspected));
+			return false;
+		}
+
+		InitPack.ProjectId = FromNativeId(Report.projectId);
+		InitPack.PackStableId = Report.packStableId;
+		InitPack.InitPackStableId = Report.packStableId;
+		InitPack.ContentRevision = Report.contentRevision;
+		InitPack.ContentHash = Report.contentHash;
+		InitPack.InitContentHash = Report.contentHash;
+		OutResult.ProjectId = InitPack.ProjectId;
+		OutResult.InitPackStableId = InitPack.PackStableId;
+		OutResult.InitContentHash = InitPack.ContentHash;
+	}
+
+	// Phase 3: Inspect each Content pack sequentially one at a time, releasing each pack buffer
+	// immediately after Vn_InspectCanonicalPackV1 so peak memory stays bounded to Init + one pack
+	// (or 64 KiB streaming MD5 only for unchanged cached packs).
+	for (int32 Index = 1; Index < OutResult.Packs.Num(); ++Index)
+	{
+		if (Abandoned != nullptr && Abandoned->load())
+		{
+			OutError = TEXT("Content activation was cancelled.");
+			return false;
+		}
+
+		FHarkenInspectedPack& Pack = OutResult.Packs[Index];
+		if (bInitReused && ReuseCache != nullptr)
+		{
+			const FString LowerName = Pack.PackFileName.ToLower();
+			if (const FHarkenInspectedPack* CachedPack = ReuseCache->PacksByLowerFileName.Find(LowerName))
+			{
+				uint64 StreamedByteCount = 0;
+				FString StreamedDigest;
+				if (!HarkenFileSource::ComputeFileDigest(Pack.VirtualPath, StreamedByteCount, StreamedDigest, OutError, Abandoned))
+				{
+					return false;
+				}
+				if (StreamedByteCount == 0)
+				{
+					OutError = FString::Printf(TEXT("Pack file %s is empty."), *Pack.VirtualPath);
+					return false;
+				}
+				Pack.InspectedByteCount = StreamedByteCount;
+				Pack.Digest = MoveTemp(StreamedDigest);
+				if (MatchesCachedPack(Pack, *CachedPack) &&
+					CachedPack->ProjectId == OutResult.ProjectId &&
+					CachedPack->InitPackStableId == OutResult.InitPackStableId &&
+					CachedPack->InitContentHash == OutResult.InitContentHash)
+				{
+					Pack.ProjectId = CachedPack->ProjectId;
+					Pack.PackStableId = CachedPack->PackStableId;
+					Pack.InitPackStableId = CachedPack->InitPackStableId;
+					Pack.ContentRevision = CachedPack->ContentRevision;
+					Pack.ContentHash = CachedPack->ContentHash;
+					Pack.InitContentHash = CachedPack->InitContentHash;
+					Pack.bUnchangedFromCache = true;
+					continue;
+				}
+			}
+		}
+
+		if (!LoadInitBytesIfNeeded())
+		{
+			return false;
+		}
+
+		TArray<uint8> PackBytes;
+		FString ReadDigest;
+		if (!HarkenFileSource::ReadFileBytesAndDigest(Pack.VirtualPath, PackBytes, ReadDigest, OutError, Abandoned))
+		{
+			return false;
+		}
+		if (PackBytes.IsEmpty())
+		{
+			OutError = FString::Printf(TEXT("Pack file %s is empty."), *Pack.VirtualPath);
+			return false;
+		}
+		Pack.InspectedByteCount = static_cast<uint64>(PackBytes.Num());
+		Pack.Digest = MoveTemp(ReadDigest);
+
+		const uint64 ActiveBufferBytes = static_cast<uint64>(InitBytes.Num()) + static_cast<uint64>(PackBytes.Num());
+		OutResult.PeakInspectBufferBytes = FMath::Max(OutResult.PeakInspectBufferBytes, ActiveBufferBytes);
+
+		VnPackInspectDescV1 Inspect{};
+		Inspect.structSize = sizeof(Inspect);
+		Inspect.pack = MakeSpan(PackBytes);
+		Inspect.init = MakeSpan(InitBytes);
+		Inspect.rootActionId = ToNativeId(Pack.RootActionId);
+		Inspect.maxInputBytes = ActiveBufferBytes + 4096;
+
+		VnPackInspectReportV1 Report{};
+		Report.structSize = sizeof(Report);
+
+		VnResult Inspected = VN_OK;
+		{
+			HarkenInspectionsInProgress().fetch_add(1);
+			ON_SCOPE_EXIT { HarkenInspectionsInProgress().fetch_sub(1); };
+			{
+				// Held per pack so the update thread can run between packs.
+				FScopeLock Lock(&HarkenCoreLock());
+				if (Abandoned != nullptr && Abandoned->load())
+				{
+					OutError = TEXT("Content activation was cancelled.");
+					return false;
+				}
+				Inspected = Native->InspectCanonicalPack(&Inspect, &Report);
+			}
+		}
+
+		// Release this content pack's buffer immediately before validating or reading the next pack.
+		PackBytes.Empty();
+
+		if (Inspected != VN_OK)
+		{
+			OutError = FString::Printf(TEXT("Inspecting %s failed: %s."),
 				*Pack.VirtualPath, *DescribeInspectPackError(Native, Inspected));
 			return false;
 		}
 
 		Pack.ProjectId = FromNativeId(Report.projectId);
 		Pack.PackStableId = Report.packStableId;
-		Pack.InitPackStableId = Pack.bInit ? Report.packStableId : Report.initPackStableId;
+		Pack.InitPackStableId = Report.initPackStableId;
 		Pack.ContentRevision = Report.contentRevision;
 		Pack.ContentHash = Report.contentHash;
-		Pack.InitContentHash = Pack.bInit ? Report.contentHash : Report.initContentHash;
+		Pack.InitContentHash = Report.initContentHash;
 
-		if (Pack.bInit)
+		const FHarkenObjectId InspectedRootAction = FromNativeId(Report.rootActionId);
+		if (InspectedRootAction != Pack.RootActionId)
 		{
-			OutResult.ProjectId = Pack.ProjectId;
-			OutResult.InitPackStableId = Pack.PackStableId;
-			OutResult.InitContentHash = Pack.ContentHash;
+			OutError = FString::Printf(
+				TEXT("Companion/binary mismatch for %s: companion guid %s does not match pack rootActionId %s."),
+				*Pack.VirtualPath, *Pack.RootActionId.ToCanonicalString(), *InspectedRootAction.ToCanonicalString());
+			return false;
 		}
-		else
+		if (Pack.ProjectId != OutResult.ProjectId)
 		{
-			const FHarkenObjectId InspectedRootAction = FromNativeId(Report.rootActionId);
-			if (InspectedRootAction != Pack.RootActionId)
-			{
-				OutError = FString::Printf(
-					TEXT("Companion/binary mismatch for %s: companion guid %s does not match pack rootActionId %s."),
-					*Pack.VirtualPath, *Pack.RootActionId.ToCanonicalString(), *InspectedRootAction.ToCanonicalString());
-				return false;
-			}
-			if (Pack.ProjectId != OutResult.ProjectId)
-			{
-				OutError = FString::Printf(
-					TEXT("Project mismatch for %s: pack project %s does not match Init project %s."),
-					*Pack.VirtualPath, *Pack.ProjectId.ToCanonicalString(), *OutResult.ProjectId.ToCanonicalString());
-				return false;
-			}
-			if (Pack.InitPackStableId != OutResult.InitPackStableId || Pack.InitContentHash != OutResult.InitContentHash)
-			{
-				OutError = FString::Printf(
-					TEXT("Pack generation mismatch for %s: binary does not match Init.bytes in %s."),
-					*Pack.VirtualPath, *OutResult.VirtualDirectory);
-				return false;
-			}
+			OutError = FString::Printf(
+				TEXT("Project mismatch for %s: pack project %s does not match Init project %s."),
+				*Pack.VirtualPath, *Pack.ProjectId.ToCanonicalString(), *OutResult.ProjectId.ToCanonicalString());
+			return false;
 		}
-
-		FMD5 Md5;
-		Md5.Update(PackBytes.GetData(), PackBytes.Num());
-		FMD5Hash Hash;
-		Hash.Set(Md5);
-		Pack.Digest = LexToString(Hash);
+		if (Pack.InitPackStableId != OutResult.InitPackStableId || Pack.InitContentHash != OutResult.InitContentHash)
+		{
+			OutError = FString::Printf(
+				TEXT("Pack generation mismatch for %s: binary does not match Init.bytes in %s."),
+				*Pack.VirtualPath, *OutResult.VirtualDirectory);
+			return false;
+		}
 	}
 
-	// Free inspection buffers before sorting or returning.
-	PackBuffers.Empty();
+	InitBytes.Empty();
 
-	// Merge inspected Variable facts with Init.json companion display names and label names.
-	for (const VnPackVariableFactV1& Fact : VariableFacts)
+	if (bInitReused && ReuseCache != nullptr)
 	{
-		FHarkenInspectedVariable Var;
-		Var.VariableId = FromNativeId(Fact.variableId);
-		Var.RangeMin = Fact.rangeMin;
-		Var.RangeMax = Fact.rangeMax;
-		Var.DefaultValue = Fact.defaultValue;
-
-		const FCompanionVariableMeta* Meta = CompanionVariables.Find(Var.VariableId);
-		Var.DisplayName = (Meta != nullptr && !Meta->DisplayName.IsEmpty())
-			? Meta->DisplayName
-			: Var.VariableId.ToCanonicalString();
-
-		for (const VnPackLabelFactV1& LabelFact : LabelFacts)
+		OutResult.Variables = ReuseCache->Variables;
+		// Refresh companion-derived display/label names in case Init.json labels changed.
+		for (FHarkenInspectedVariable& Var : OutResult.Variables)
 		{
-			if (FromNativeId(LabelFact.variableId) != Var.VariableId)
+			if (const FCompanionVariableMeta* Meta = CompanionVariables.Find(Var.VariableId))
 			{
-				continue;
-			}
-			FHarkenVariableLabelInfo LabelInfo;
-			LabelInfo.LabelId = FromNativeId(LabelFact.labelId);
-			LabelInfo.Anchor = LabelFact.anchor;
-			if (Meta != nullptr)
-			{
-				if (const FString* FoundName = Meta->LabelNames.Find(LabelInfo.LabelId))
+				if (!Meta->DisplayName.IsEmpty())
 				{
-					LabelInfo.DisplayName = *FoundName;
+					Var.DisplayName = Meta->DisplayName;
+				}
+				for (FHarkenVariableLabelInfo& LabelInfo : Var.Labels)
+				{
+					if (const FString* FoundName = Meta->LabelNames.Find(LabelInfo.LabelId))
+					{
+						if (!FoundName->IsEmpty())
+						{
+							LabelInfo.DisplayName = *FoundName;
+						}
+					}
 				}
 			}
-			if (LabelInfo.DisplayName.IsEmpty())
-			{
-				LabelInfo.DisplayName = LabelInfo.LabelId.ToCanonicalString();
-			}
-			Var.Labels.Add(MoveTemp(LabelInfo));
 		}
+	}
+	else
+	{
+		// Merge inspected Variable facts with Init.json companion display names and label names.
+		for (const VnPackVariableFactV1& Fact : VariableFacts)
+		{
+			FHarkenInspectedVariable Var;
+			Var.VariableId = FromNativeId(Fact.variableId);
+			Var.RangeMin = Fact.rangeMin;
+			Var.RangeMax = Fact.rangeMax;
+			Var.DefaultValue = Fact.defaultValue;
 
-		OutResult.Variables.Add(MoveTemp(Var));
+			const FCompanionVariableMeta* Meta = CompanionVariables.Find(Var.VariableId);
+			Var.DisplayName = (Meta != nullptr && !Meta->DisplayName.IsEmpty())
+				? Meta->DisplayName
+				: Var.VariableId.ToCanonicalString();
+
+			for (const VnPackLabelFactV1& LabelFact : LabelFacts)
+			{
+				if (FromNativeId(LabelFact.variableId) != Var.VariableId)
+				{
+					continue;
+				}
+				FHarkenVariableLabelInfo LabelInfo;
+				LabelInfo.LabelId = FromNativeId(LabelFact.labelId);
+				LabelInfo.Anchor = LabelFact.anchor;
+				if (Meta != nullptr)
+				{
+					if (const FString* FoundName = Meta->LabelNames.Find(LabelInfo.LabelId))
+					{
+						LabelInfo.DisplayName = *FoundName;
+					}
+				}
+				if (LabelInfo.DisplayName.IsEmpty())
+				{
+					LabelInfo.DisplayName = LabelInfo.LabelId.ToCanonicalString();
+				}
+				Var.Labels.Add(MoveTemp(LabelInfo));
+			}
+
+			OutResult.Variables.Add(MoveTemp(Var));
+		}
 	}
 
 	// Include companion-only variables if Init.json declares any not yet reflected in VariableFacts.

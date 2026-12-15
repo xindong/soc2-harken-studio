@@ -358,6 +358,51 @@ FAutoConsoleCommandWithWorldAndArgs GCmdHarkenStopAfter(
 				return false;
 			}));
 	}));
+#if WITH_EDITOR
+FAutoConsoleCommandWithWorldAndArgs GCmdHarkenHotReload(
+	TEXT("harken.HotReload"),
+	TEXT("Editor-only Harken Pack hot-reload for the active PIE session: harken.HotReload [async]"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+	{
+		UHarkenSubsystem* Subsystem = ResolveSubsystem(World);
+		if (Subsystem == nullptr)
+		{
+			UE_LOG(LogHarken, Error, TEXT("harken.HotReload: no GameInstance world available."));
+			return;
+		}
+		const bool bAsync = Args.Num() >= 1 && Args[0].Equals(TEXT("async"), ESearchCase::IgnoreCase);
+		FString Error;
+		if (bAsync)
+		{
+			if (Subsystem->HotReloadActivePackDirectoryAsync(Error))
+			{
+				UE_LOG(LogHarken, Display, TEXT("harken.HotReload async started."));
+			}
+			else
+			{
+				UE_LOG(LogHarken, Error, TEXT("harken.HotReload async failed: %s"), *Error);
+			}
+		}
+		else
+		{
+			bool bDeferred = false;
+			if (Subsystem->HotReloadActivePackDirectory(Error, &bDeferred))
+			{
+				const FHarkenOutputStats Stats = Subsystem->GetOutputStats();
+				UE_LOG(LogHarken, Display,
+					TEXT("harken.HotReload %s: rev=%lld reloadCount=%d identity=[%s]"),
+					bDeferred ? TEXT("deferred") : TEXT("succeeded"),
+					static_cast<long long>(Stats.ActiveSetRevision),
+					Subsystem->GetHotReloadCount(),
+					*Stats.ContentIdentity);
+			}
+			else
+			{
+				UE_LOG(LogHarken, Error, TEXT("harken.HotReload failed (previous content retained): %s"), *Error);
+			}
+		}
+	}));
+#endif
 }
 
 void ShutdownHarkenConsoleCommands()

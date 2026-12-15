@@ -918,3 +918,419 @@ bool UHarkenAssetSyncLibrary::ValidateHarkenAssets(const FString& TargetContentP
 	OutReport.bSucceeded = !OutReport.HasErrors();
 	return OutReport.bSucceeded;
 }
+
+bool FHarkenCookClosureReport::HasErrors() const
+{
+	return Issues.ContainsByPredicate([](const FHarkenSyncIssue& Issue) { return Issue.Severity == EHarkenSyncSeverity::Error; });
+}
+
+FString FHarkenCookClosureReport::FormatSummary() const
+{
+	int32 ErrorCount = 0;
+	int32 WarningCount = 0;
+	for (const FHarkenSyncIssue& Issue : Issues)
+	{
+		if (Issue.Severity == EHarkenSyncSeverity::Error)
+		{
+			++ErrorCount;
+		}
+		else if (Issue.Severity == EHarkenSyncSeverity::Warning)
+		{
+			++WarningCount;
+		}
+	}
+	return FString::Printf(
+		TEXT("Succeeded=%s Platform=%s Dirs=%d Files=%d Errors=%d Warnings=%d"),
+		bSucceeded ? TEXT("true") : TEXT("false"),
+		*TargetPlatform,
+		PublicationDirectories.Num(),
+		StagedUfsFiles.Num(),
+		ErrorCount,
+		WarningCount);
+}
+
+namespace
+{
+void AddClosureIssue(FHarkenCookClosureReport& Report, EHarkenSyncSeverity Severity,
+	const FString& ObjectPath, const FString& Message)
+{
+	FHarkenSyncIssue Issue;
+	Issue.Severity = Severity;
+	Issue.ObjectPath = ObjectPath;
+	Issue.Message = Message;
+	Report.Issues.Add(MoveTemp(Issue));
+}
+
+bool ContainsParentTraversalSegment(const FString& RelativePath)
+{
+	FString Normalized = RelativePath.TrimStartAndEnd();
+	Normalized.ReplaceInline(TEXT("\\"), TEXT("/"));
+	if (Normalized.IsEmpty() || Normalized.StartsWith(TEXT("/")) || !FPaths::IsRelative(Normalized))
+	{
+		return true;
+	}
+	TArray<FString> Segments;
+	Normalized.ParseIntoArray(Segments, TEXT("/"), true);
+	for (const FString& Segment : Segments)
+	{
+		if (Segment == TEXT(".."))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+FString NormalizeUfsRelativePath(const FString& BaseDir, const FString& FileName)
+{
+	FString Combined = FPaths::Combine(BaseDir, FileName);
+	Combined.ReplaceInline(TEXT("\\"), TEXT("/"));
+	if (Combined.StartsWith(TEXT("/Game/"), ESearchCase::IgnoreCase))
+	{
+		Combined.RightChopInline(6);
+	}
+	while (Combined.StartsWith(TEXT("/")))
+	{
+		Combined.RightChopInline(1);
+	}
+	return Combined;
+}
+}
+
+bool UHarkenAssetSyncLibrary::CollectPublishedDependencyClosure(const FString& TargetContentPath,
+	const FString& TargetPlatform, bool bCheckUfsStagingConfig, FHarkenCookClosureReport& OutReport)
+{
+	OutReport = FHarkenCookClosureReport();
+	const FString NormalizedTarget = NormalizeContentPackagePath(TargetContentPath);
+	if (NormalizedTarget.IsEmpty())
+	{
+		AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, TargetContentPath,
+			TEXT("TargetContentPath must not be empty."));
+		return false;
+	}
+
+	TArray<UHarkenPack*> Packs;
+	TArray<UHarkenAction*> Actions;
+	TArray<UHarkenVariable*> Variables;
+	TArray<UHarkenBus*> Busses;
+	GatherExistingAssets(NormalizedTarget, Packs, Actions, Variables, Busses);
+
+	TArray<const UObject*> Roots;
+	Roots.Reserve(Packs.Num() + Actions.Num() + Variables.Num() + Busses.Num());
+	for (const UHarkenAction* Action : Actions)
+	{
+		Roots.Add(Action);
+	}
+	for (const UHarkenVariable* Variable : Variables)
+	{
+		Roots.Add(Variable);
+	}
+	for (const UHarkenBus* Bus : Busses)
+	{
+		Roots.Add(Bus);
+	}
+	for (const UHarkenPack* Pack : Packs)
+	{
+		Roots.Add(Pack);
+	}
+
+	return CollectPublishedDependencyClosureFromAssets(Roots, TargetPlatform, bCheckUfsStagingConfig, OutReport);
+}
+
+bool UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+	TConstArrayView<const UObject*> RootReferenceAssets, const FString& TargetPlatform,
+	bool bCheckUfsStagingConfig, FHarkenCookClosureReport& OutReport)
+{
+	OutReport = FHarkenCookClosureReport();
+	OutReport.TargetPlatform = HarkenPackInspection::MapUnrealPlatformToHarkenPlatform(TargetPlatform);
+
+	int32 FormatOldest = 0;
+	int32 FormatNewest = 0;
+	FString FormatError;
+	if (!HarkenPackInspection::QuerySupportedPackFormatRange(FormatOldest, FormatNewest, FormatError))
+	{
+		AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, TEXT("HarkenRuntime"), FormatError);
+		return false;
+	}
+
+	auto CheckSchema = [&](const FString& ObjectPath, int32 Version)
+	{
+		if (Version > 0 && (Version < FormatOldest || Version > FormatNewest))
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, ObjectPath,
+				FString::Printf(TEXT("Incompatible packMetadataVersion %d; runtime supports %d..%d."),
+					Version, FormatOldest, FormatNewest));
+		}
+	};
+
+	TArray<const UHarkenPack*> PackQueue;
+	TSet<const UHarkenPack*> VisitedPacks;
+
+	auto EnqueuePack = [&](const UHarkenPack* Pack, const FString& ReferrerPath)
+	{
+		if (Pack == nullptr)
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, ReferrerPath,
+				TEXT("Missing OwningPack or Pack dependency reference."));
+			return;
+		}
+		if (!VisitedPacks.Contains(Pack))
+		{
+			VisitedPacks.Add(Pack);
+			PackQueue.Add(Pack);
+		}
+	};
+
+	for (const UObject* Root : RootReferenceAssets)
+	{
+		if (Root == nullptr)
+		{
+			continue;
+		}
+		const FString Path = Root->GetPathName();
+		if (const UHarkenAction* Action = Cast<UHarkenAction>(Root))
+		{
+			if (Action->bStale)
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Stale UHarkenAction reference."));
+				continue;
+			}
+			if (!Action->ActionId.IsValid())
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Invalid ActionId."));
+			}
+			if (!Action->ProjectId.IsValid())
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Invalid ProjectId."));
+			}
+			CheckSchema(Path, Action->PackMetadataVersion);
+			const UHarkenPack* OwningPack = Action->OwningPack.IsNull() ? nullptr : Action->OwningPack.LoadSynchronous();
+			EnqueuePack(OwningPack, Path);
+		}
+		else if (const UHarkenVariable* Variable = Cast<UHarkenVariable>(Root))
+		{
+			if (Variable->bStale)
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Stale UHarkenVariable reference."));
+				continue;
+			}
+			if (!Variable->VariableId.IsValid())
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Invalid VariableId."));
+			}
+			if (!Variable->ProjectId.IsValid())
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Invalid ProjectId."));
+			}
+			CheckSchema(Path, Variable->PackMetadataVersion);
+			const UHarkenPack* OwningPack = Variable->OwningPack.IsNull() ? nullptr : Variable->OwningPack.LoadSynchronous();
+			EnqueuePack(OwningPack, Path);
+		}
+		else if (const UHarkenBus* Bus = Cast<UHarkenBus>(Root))
+		{
+			if (Bus->bStale)
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Stale UHarkenBus reference."));
+				continue;
+			}
+			if (!Bus->BusId.IsValid())
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, Path, TEXT("Invalid BusId."));
+			}
+			if (!Bus->OwningPack.IsNull())
+			{
+				const UHarkenPack* OwningPack = Bus->OwningPack.LoadSynchronous();
+				EnqueuePack(OwningPack, Path);
+			}
+		}
+		else if (const UHarkenPack* Pack = Cast<UHarkenPack>(Root))
+		{
+			EnqueuePack(Pack, Path);
+		}
+	}
+
+	// Expand transitive pack dependencies (e.g., Content Pack -> Init Pack).
+	for (int32 QueueIndex = 0; QueueIndex < PackQueue.Num(); ++QueueIndex)
+	{
+		const UHarkenPack* Pack = PackQueue[QueueIndex];
+		const FString PackPath = Pack->GetPathName();
+		for (const TSoftObjectPtr<UHarkenPack>& DepPtr : Pack->Dependencies)
+		{
+			if (DepPtr.IsNull())
+			{
+				continue;
+			}
+			const UHarkenPack* Dep = DepPtr.LoadSynchronous();
+			EnqueuePack(Dep, PackPath);
+		}
+	}
+
+	if (PackQueue.IsEmpty())
+	{
+		AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, TEXT("Harken"),
+			TEXT("No Harken packs were resolved from the provided reference assets."));
+		return false;
+	}
+
+	// Inspect each resolved target-platform publication directory once to verify paired files,
+	// companion schema compatibility, and Init/Content lineage.
+	TMap<FString, FHarkenInspectedDirectory> InspectedByDir;
+	TSet<FString> FailedDirs;
+	TSet<FString> AddedUfsPaths;
+	TSet<FString> AddedPubDirs;
+
+	auto AddUfsEntry = [&](const FString& UfsRelPath, const FString& PackAssetPath, EHarkenCookClosureFileKind Kind)
+	{
+		const FString Key = UfsRelPath.ToLower();
+		if (AddedUfsPaths.Contains(Key))
+		{
+			return;
+		}
+		AddedUfsPaths.Add(Key);
+		FHarkenCookClosureEntry Entry;
+		Entry.UfsRelativePath = UfsRelPath;
+		Entry.SourcePackAssetPath = PackAssetPath;
+		Entry.Kind = Kind;
+		OutReport.StagedUfsFiles.Add(MoveTemp(Entry));
+	};
+
+	for (const UHarkenPack* Pack : PackQueue)
+	{
+		const FString PackPath = Pack->GetPathName();
+		if (Pack->bStale)
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath, TEXT("Stale UHarkenPack reference."));
+			continue;
+		}
+		if (!Pack->ProjectId.IsValid())
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath, TEXT("Invalid ProjectId."));
+			continue;
+		}
+		uint64 PackStableId = 0;
+		if (!Pack->TryGetPackStableId(PackStableId))
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath, TEXT("Invalid PackStableIdHex."));
+			continue;
+		}
+		CheckSchema(PackPath, Pack->PackMetadataVersion);
+
+		FString TargetPubDir;
+		FString RemapError;
+		if (!HarkenPackInspection::RemapPublicationDirectoryForPlatform(
+				Pack->PublicationDirectory, Pack->Platform, Pack->Language, OutReport.TargetPlatform,
+				TargetPubDir, RemapError))
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath, RemapError);
+			continue;
+		}
+
+		const FString DirKey = TargetPubDir.ToLower();
+		if (!AddedPubDirs.Contains(DirKey))
+		{
+			AddedPubDirs.Add(DirKey);
+			OutReport.PublicationDirectories.Add(TargetPubDir);
+
+			if (bCheckUfsStagingConfig)
+			{
+				FString StageError;
+				if (!HarkenPackInspection::IsDirectoryCoveredByUfsStagingConfig(
+						TargetPubDir, OutReport.TargetPlatform, StageError))
+				{
+					AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath, StageError);
+				}
+			}
+		}
+
+		if (FailedDirs.Contains(DirKey))
+		{
+			continue;
+		}
+
+		FHarkenInspectedDirectory* InspectedDir = InspectedByDir.Find(DirKey);
+		if (InspectedDir == nullptr)
+		{
+			FHarkenInspectedDirectory FreshInspected;
+			FString InspectError;
+			if (!HarkenPackInspection::InspectDirectory(TargetPubDir, FreshInspected, InspectError))
+			{
+				FailedDirs.Add(DirKey);
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, TargetPubDir, InspectError);
+				continue;
+			}
+			InspectedDir = &InspectedByDir.Add(DirKey, MoveTemp(FreshInspected));
+		}
+
+		if (InspectedDir->ProjectId != Pack->ProjectId)
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath,
+				FString::Printf(TEXT("Project mismatch: pack references %s, directory %s contains %s."),
+					*Pack->ProjectId.ToCanonicalString(), *TargetPubDir, *InspectedDir->ProjectId.ToCanonicalString()));
+			continue;
+		}
+
+		// Always ensure paired Init binary + Init companion are included in the closure.
+		const FHarkenInspectedPack* InitEntry = InspectedDir->Packs.FindByPredicate(
+			[](const FHarkenInspectedPack& Candidate) { return Candidate.bInit; });
+		if (InitEntry == nullptr)
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, TargetPubDir, TEXT("Missing Init pack in publication directory."));
+			continue;
+		}
+		AddUfsEntry(NormalizeUfsRelativePath(TargetPubDir, InitEntry->PackFileName), PackPath, EHarkenCookClosureFileKind::PackBinary);
+		AddUfsEntry(NormalizeUfsRelativePath(TargetPubDir, InitEntry->CompanionFileName), PackPath, EHarkenCookClosureFileKind::PackCompanion);
+
+		// Locate and pair this Pack's binary + companion in the target-platform directory.
+		const FHarkenInspectedPack* MatchedPack = InspectedDir->Packs.FindByPredicate(
+			[Pack](const FHarkenInspectedPack& Candidate)
+			{
+				return Candidate.PackFileName.Equals(Pack->PackFileName, ESearchCase::IgnoreCase);
+			});
+		if (MatchedPack == nullptr)
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath,
+				FString::Printf(TEXT("Pack file '%s' is missing from target-platform directory '%s'."),
+					*Pack->PackFileName, *TargetPubDir));
+			continue;
+		}
+		if (!MatchedPack->CompanionFileName.Equals(Pack->CompanionFileName, ESearchCase::IgnoreCase))
+		{
+			AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath,
+				FString::Printf(TEXT("Companion mismatch for '%s': expected '%s', found '%s'."),
+					*Pack->PackFileName, *Pack->CompanionFileName, *MatchedPack->CompanionFileName));
+			continue;
+		}
+
+		AddUfsEntry(NormalizeUfsRelativePath(TargetPubDir, MatchedPack->PackFileName), PackPath, EHarkenCookClosureFileKind::PackBinary);
+		AddUfsEntry(NormalizeUfsRelativePath(TargetPubDir, MatchedPack->CompanionFileName), PackPath, EHarkenCookClosureFileKind::PackCompanion);
+
+		// Pair any declared external streaming media files for this Pack.
+		const FString FullDir = FPaths::ConvertRelativePathToFull(InspectedDir->VirtualDirectory);
+		for (const FString& MediaRelPath : Pack->ExternalMediaFiles)
+		{
+			if (ContainsParentTraversalSegment(MediaRelPath))
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath,
+					FString::Printf(TEXT("Unsafe ExternalMediaFiles path '%s'."), *MediaRelPath));
+				continue;
+			}
+			const FString MediaFullPath = FPaths::Combine(FullDir, MediaRelPath);
+			if (IFileManager::Get().FileSize(*MediaFullPath) <= 0)
+			{
+				AddClosureIssue(OutReport, EHarkenSyncSeverity::Error, PackPath,
+					FString::Printf(TEXT("Missing or empty external media file '%s' in '%s'."), *MediaRelPath, *TargetPubDir));
+				continue;
+			}
+			AddUfsEntry(NormalizeUfsRelativePath(TargetPubDir, MediaRelPath), PackPath, EHarkenCookClosureFileKind::ExternalMedia);
+		}
+	}
+
+	OutReport.PublicationDirectories.Sort();
+	OutReport.StagedUfsFiles.Sort([](const FHarkenCookClosureEntry& A, const FHarkenCookClosureEntry& B)
+	{
+		return A.UfsRelativePath < B.UfsRelativePath;
+	});
+
+	OutReport.bSucceeded = !OutReport.HasErrors();
+	return OutReport.bSucceeded;
+}

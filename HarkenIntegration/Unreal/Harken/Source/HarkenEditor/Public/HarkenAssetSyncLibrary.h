@@ -68,6 +68,53 @@ struct HARKENEDITOR_API FHarkenSyncReport
 	FString FormatSummary() const;
 };
 
+UENUM(BlueprintType)
+enum class EHarkenCookClosureFileKind : uint8
+{
+	PackBinary,
+	PackCompanion,
+	ExternalMedia,
+};
+
+USTRUCT(BlueprintType)
+struct HARKENEDITOR_API FHarkenCookClosureEntry
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	FString UfsRelativePath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	FString SourcePackAssetPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	EHarkenCookClosureFileKind Kind = EHarkenCookClosureFileKind::PackBinary;
+};
+
+USTRUCT(BlueprintType)
+struct HARKENEDITOR_API FHarkenCookClosureReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	bool bSucceeded = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	FString TargetPlatform;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	TArray<FString> PublicationDirectories;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	TArray<FHarkenCookClosureEntry> StagedUfsFiles;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Harken|Editor")
+	TArray<FHarkenSyncIssue> Issues;
+
+	bool HasErrors() const;
+	FString FormatSummary() const;
+};
+
 UCLASS()
 class HARKENEDITOR_API UHarkenAssetSyncLibrary : public UBlueprintFunctionLibrary
 {
@@ -87,4 +134,15 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Harken|Editor")
 	static bool ValidateHarkenAssets(const FString& TargetContentPath, const FString& ExpectedPublishedDirectory,
 		FHarkenSyncReport& OutReport);
+
+	// Collects and validates the target-platform published dependency closure (Init, referenced Packs,
+	// paired Companion JSONs, and declared ExternalMediaFiles) from formal reference assets under TargetContentPath.
+	UFUNCTION(BlueprintCallable, Category = "Harken|Editor")
+	static bool CollectPublishedDependencyClosure(const FString& TargetContentPath, const FString& TargetPlatform,
+		bool bCheckUfsStagingConfig, FHarkenCookClosureReport& OutReport);
+
+	// Collects and validates the target-platform published dependency closure starting from an explicit set
+	// of root reference assets (UHarkenAction, UHarkenVariable, UHarkenBus, or UHarkenPack).
+	static bool CollectPublishedDependencyClosureFromAssets(TConstArrayView<const UObject*> RootReferenceAssets,
+		const FString& TargetPlatform, bool bCheckUfsStagingConfig, FHarkenCookClosureReport& OutReport);
 };

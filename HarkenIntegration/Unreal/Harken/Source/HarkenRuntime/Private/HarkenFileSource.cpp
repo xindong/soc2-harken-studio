@@ -4,6 +4,7 @@
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/SecureHash.h"
 
 namespace
 {
@@ -228,10 +229,67 @@ bool ListDirectoryFiles(const FString& VirtualDirectory, TArray<FString>& OutFil
 	return true;
 }
 
-bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutError,
-	const std::atomic<bool>* Abandoned)
+bool ComputeFileDigest(const FString& VirtualPath, uint64& OutByteCount, FString& OutMd5Digest,
+	FString& OutError, const std::atomic<bool>* Abandoned)
+{
+	OutByteCount = 0;
+	OutMd5Digest.Reset();
+	OutError.Reset();
+
+	if (Abandoned != nullptr && Abandoned->load())
+	{
+		OutError = TEXT("Content activation was cancelled.");
+		return false;
+	}
+
+	IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+	TUniquePtr<IFileHandle> Handle(PlatformFile.OpenRead(*VirtualPath));
+	if (!Handle.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Cannot open UFS file %s."), *VirtualPath);
+		return false;
+	}
+
+	const int64 Size = Handle->Size();
+	if (Size < 0)
+	{
+		OutError = FString::Printf(TEXT("UFS file %s has an unsupported size %lld."), *VirtualPath, static_cast<long long>(Size));
+		return false;
+	}
+
+	TArray<uint8> ChunkBuffer;
+	ChunkBuffer.SetNumUninitialized(static_cast<int32>(FMath::Min<int64>(Size, static_cast<int64>(kUfsReadChunkBytes))));
+	FMD5 Md5;
+	int64 Offset = 0;
+	while (Offset < Size)
+	{
+		if (Abandoned != nullptr && Abandoned->load())
+		{
+			OutError = TEXT("Content activation was cancelled.");
+			return false;
+		}
+		const int64 Chunk = FMath::Min<int64>(Size - Offset, static_cast<int64>(kUfsReadChunkBytes));
+		if (!Handle->ReadAt(ChunkBuffer.GetData(), Chunk, Offset))
+		{
+			OutError = FString::Printf(TEXT("Failed to read UFS file %s at offset %lld."), *VirtualPath, static_cast<long long>(Offset));
+			return false;
+		}
+		Md5.Update(ChunkBuffer.GetData(), static_cast<uint32>(Chunk));
+		Offset += Chunk;
+	}
+
+	FMD5Hash Hash;
+	Hash.Set(Md5);
+	OutByteCount = static_cast<uint64>(Size);
+	OutMd5Digest = LexToString(Hash);
+	return true;
+}
+
+bool ReadFileBytesAndDigest(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutMd5Digest,
+	FString& OutError, const std::atomic<bool>* Abandoned)
 {
 	OutBytes.Reset();
+	OutMd5Digest.Reset();
 	OutError.Reset();
 
 	if (Abandoned != nullptr && Abandoned->load())
@@ -256,6 +314,7 @@ bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString&
 	}
 
 	OutBytes.SetNumUninitialized(static_cast<int32>(Size));
+	FMD5 Md5;
 	int64 Offset = 0;
 	while (Offset < Size)
 	{
@@ -272,9 +331,21 @@ bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString&
 			OutError = FString::Printf(TEXT("Failed to read UFS file %s at offset %lld."), *VirtualPath, static_cast<long long>(Offset));
 			return false;
 		}
+		Md5.Update(OutBytes.GetData() + Offset, static_cast<uint32>(Chunk));
 		Offset += Chunk;
 	}
+
+	FMD5Hash Hash;
+	Hash.Set(Md5);
+	OutMd5Digest = LexToString(Hash);
 	return true;
+}
+
+bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutError,
+	const std::atomic<bool>* Abandoned)
+{
+	FString UnusedDigest;
+	return ReadFileBytesAndDigest(VirtualPath, OutBytes, UnusedDigest, OutError, Abandoned);
 }
 
 bool ReadFileText(const FString& VirtualPath, FString& OutText, FString& OutError,

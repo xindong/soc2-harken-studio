@@ -73,6 +73,10 @@ public:
 
 	static FString FormatHex64(uint64 Value);
 	static bool ParseHex64(const FString& HexText, uint64& OutValue);
+
+#if WITH_EDITOR
+	virtual void OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::Cook::FCookEventContext& Context) override;
+#endif
 };
 
 UCLASS(BlueprintType)
@@ -101,6 +105,10 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Harken|Publication")
 	bool bStale = false;
+
+#if WITH_EDITOR
+	virtual void OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::Cook::FCookEventContext& Context) override;
+#endif
 };
 
 UCLASS(BlueprintType)
@@ -144,6 +152,10 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Harken")
 	bool FindLabelIdByName(const FString& LabelName, FHarkenObjectId& OutLabelId) const;
+
+#if WITH_EDITOR
+	virtual void OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::Cook::FCookEventContext& Context) override;
+#endif
 };
 
 UCLASS(BlueprintType)
@@ -172,4 +184,8 @@ public:
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Harken|Publication")
 	bool bStale = false;
+
+#if WITH_EDITOR
+	virtual void OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::Cook::FCookEventContext& Context) override;
+#endif
 };

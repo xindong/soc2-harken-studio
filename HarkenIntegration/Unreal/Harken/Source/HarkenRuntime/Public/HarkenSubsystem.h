@@ -22,6 +22,9 @@ class UWorld;
 struct FHarkenInspectedDirectory;
 struct FHarkenNative;
 struct FHarkenOutputGate;
+#if WITH_EDITOR
+struct FHarkenPackReuseCache;
+#endif
 
 UENUM(BlueprintType)
 enum class EHarkenSessionState : uint8
@@ -100,6 +103,9 @@ struct FHarkenOutputStats
 };
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FHarkenContentActivatedSignature, bool, bSucceeded, const FString&, Error);
+#if WITH_EDITOR
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FHarkenContentHotReloadedSignature, bool /*bSucceeded*/, bool /*bDeferred*/, const FString& /*ErrorOrSummary*/);
+#endif
 
 UCLASS()
 class HARKENRUNTIME_API UHarkenSubsystem : public UGameInstanceSubsystem
@@ -333,6 +339,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Harken")
 	FHarkenOutputStats GetOutputStats() const;
 
+#if WITH_EDITOR
+	// Editor-only PIE Pack hot-reload entrypoints. Never compiled into packaged game builds.
+	FString GetActiveContentVirtualDirectory() const;
+	bool HotReloadActivePackDirectory(FString& OutError, bool* OutDeferred = nullptr);
+	bool HotReloadActivePackDirectoryAsync(FString& OutError);
+	const FString& GetLastHotReloadError() const { return LastHotReloadError; }
+	int32 GetHotReloadCount() const { return HotReloadCount; }
+	bool HasPendingDeferredHotReload() const { return bPendingDeferredHotReload; }
+	FHarkenContentHotReloadedSignature& OnContentHotReloaded() { return ContentHotReloadedDelegate; }
+#endif
+
 	UPROPERTY(BlueprintAssignable, Category = "Harken")
 	FHarkenContentActivatedSignature OnContentActivated;
 
@@ -407,6 +424,12 @@ private:
 	void InvalidateActivation();
 	void ReleaseOutputObjects();
 	void ResetActiveContentMetadata();
+#if WITH_EDITOR
+	void InvalidateHotReload();
+	void UpdateInspectionCache(const FHarkenInspectedDirectory& Inspected);
+	bool ApplyHotReloadInspectedDirectory(const FHarkenInspectedDirectory& Inspected, bool& OutDeferred, FString& OutError);
+	void FinishAsyncHotReload(bool bPrepared, FHarkenInspectedDirectory Inspected, FString PrepareError);
+#endif
 
 	UPROPERTY(Transient)
 	TObjectPtr<UHarkenOutputSound> OutputSound;
@@ -469,4 +492,15 @@ private:
 	bool bSawGameFrame = false;
 	double LastGameFrameSeconds = 0.0;
 	float MaxGameFrameMs = 0.0f;
+#if WITH_EDITOR
+	uint32 HotReloadToken = 0;
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> HotReloadAbandoned;
+	TUniquePtr<FHarkenPackReuseCache> ActiveInspectionCache;
+	bool bPendingDeferredHotReload = false;
+	int32 PendingDeferredHotReloadGeneration = 0;
+	FString PendingDeferredHotReloadDirectory;
+	FString LastHotReloadError;
+	int32 HotReloadCount = 0;
+	FHarkenContentHotReloadedSignature ContentHotReloadedDelegate;
+#endif
 };

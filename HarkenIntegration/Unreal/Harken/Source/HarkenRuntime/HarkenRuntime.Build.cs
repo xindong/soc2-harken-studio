@@ -10,6 +10,10 @@ public class HarkenRuntime : ModuleRules
 
 		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
 		PrivateDependencyModuleNames.AddRange(new[] { "AudioMixer", "AudioMixerCore", "AudioExtensions", "Json", "Projects" });
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("TargetPlatform");
+		}
 
 		string EngineSource = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../../../HarkenEngine/Source"));
 		PrivateIncludePaths.Add(Path.Combine(EngineSource, "Core/api/include"));

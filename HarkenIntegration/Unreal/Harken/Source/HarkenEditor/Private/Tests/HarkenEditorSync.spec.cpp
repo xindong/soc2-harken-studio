@@ -3,6 +3,7 @@
 #include "HarkenAssetSyncLibrary.h"
 #include "HarkenAssets.h"
 #include "HarkenPackInspection.h"
+#include "HarkenPieHotReloadWatcher.h"
 #include "HarkenSubsystem.h"
 
 #include "AssetRegistry/AssetData.h"
@@ -255,6 +256,200 @@ void FHarkenEditorSyncSpec::Define()
 					PublishedDir, UHarkenSubsystem::GetDefaultPlatformDirectoryName(), TEXT(""),
 					TargetContentPath, TEXT(""), false, BadSchemaReport));
 			TestTrue(TEXT("bad schema report has errors"), BadSchemaReport.HasErrors());
+		});
+
+		It("collects reference-driven Cook dependency closure with paired validation and external media", [this]()
+		{
+			const FString PlatformName = UHarkenSubsystem::GetDefaultPlatformDirectoryName();
+			const FString SampleFullDir = FPaths::Combine(
+				FPaths::ProjectContentDir(), FString::Printf(TEXT("Harken/Sample/%s"), *PlatformName));
+			if (!IFileManager::Get().DirectoryExists(*SampleFullDir))
+			{
+				AddError(FString::Printf(TEXT("Required sample directory not found: %s"), *SampleFullDir));
+				return;
+			}
+
+			const FString UniqueTag = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+			const FString TempRelPubDir = FString::Printf(TEXT("Harken/TempClosure_%s/%s"), *UniqueTag, *PlatformName);
+			const FString TempFullPubDir = FPaths::Combine(FPaths::ProjectContentDir(), TempRelPubDir);
+			const FString ClosureAssetsPath = FString::Printf(TEXT("/Game/Harken/TempClosureAssets_%s"), *UniqueTag);
+			IFileManager::Get().MakeDirectory(*TempFullPubDir, true);
+			ON_SCOPE_EXIT
+			{
+				IFileManager::Get().DeleteDirectory(*FPaths::Combine(
+					FPaths::ProjectContentDir(), FString::Printf(TEXT("Harken/TempClosure_%s"), *UniqueTag)), false, true);
+			};
+
+			TArray<FString> SourceFiles;
+			IFileManager::Get().FindFiles(SourceFiles, *FPaths::Combine(SampleFullDir, TEXT("*")), true, false);
+			for (const FString& FileName : SourceFiles)
+			{
+				TestTrue(FString::Printf(TEXT("copied sample file %s"), *FileName),
+					IFileManager::Get().Copy(*FPaths::Combine(TempFullPubDir, FileName), *FPaths::Combine(SampleFullDir, FileName)) == COPY_OK);
+			}
+
+			FHarkenSyncReport SyncReport;
+			if (!TestTrue(TEXT("SyncPublishedDirectory created reference assets"),
+				UHarkenAssetSyncLibrary::SyncPublishedDirectory(
+					TempRelPubDir, PlatformName, TEXT(""), ClosureAssetsPath, TEXT(""), false, SyncReport)))
+			{
+				AddError(SyncReport.FormatSummary());
+				return;
+			}
+
+			IAssetRegistry& AssetRegistry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+			TArray<FAssetData> Assets;
+			AssetRegistry.GetAssetsByPath(FName(*ClosureAssetsPath), Assets, true);
+
+			UHarkenAction* PlayRainAction = nullptr;
+			for (const FAssetData& Data : Assets)
+			{
+				if (UHarkenAction* Action = Cast<UHarkenAction>(Data.GetAsset()))
+				{
+					if (Action->DisplayName == TEXT("PlayRain"))
+					{
+						PlayRainAction = Action;
+						break;
+					}
+				}
+			}
+			if (!TestNotNull(TEXT("found PlayRain Action"), PlayRainAction))
+			{
+				return;
+			}
+
+			// 1. Single-Action root closure pulls Init + PlayRain paired files and excludes unreferenced StopRain.
+			TArray<const UObject*> SingleRoot = { PlayRainAction };
+			FHarkenCookClosureReport SingleClosure;
+			if (!TestTrue(TEXT("CollectPublishedDependencyClosureFromAssets succeeded for PlayRain"),
+				UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+					SingleRoot, PlatformName, false, SingleClosure)))
+			{
+				AddError(SingleClosure.FormatSummary());
+				return;
+			}
+			TestEqual(TEXT("single Action closure collects exactly 4 paired UFS files (Init + PlayRain)"),
+				SingleClosure.StagedUfsFiles.Num(), 4);
+			TestTrue(TEXT("closure includes Init.bytes"),
+				SingleClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.EndsWith(TEXT("/Init.bytes")); }));
+			TestTrue(TEXT("closure includes Init.json"),
+				SingleClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.EndsWith(TEXT("/Init.json")); }));
+			TestTrue(TEXT("closure includes PlayRain.bytes"),
+				SingleClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.EndsWith(TEXT("/PlayRain.bytes")); }));
+			TestTrue(TEXT("closure includes PlayRain.json"),
+				SingleClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.EndsWith(TEXT("/PlayRain.json")); }));
+			TestFalse(TEXT("closure excludes unreferenced StopRain"),
+				SingleClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.Contains(TEXT("StopRain")); }));
+
+			// 2. External media pairing: valid file included, missing file rejected.
+			UHarkenPack* PlayRainPack = PlayRainAction->OwningPack.LoadSynchronous();
+			if (!TestNotNull(TEXT("PlayRain OwningPack loaded"), PlayRainPack))
+			{
+				return;
+			}
+			const FString StreamFilePath = FPaths::Combine(TempFullPubDir, TEXT("rain_external.stream"));
+			TestTrue(TEXT("created external stream fixture"), FFileHelper::SaveStringToFile(TEXT("STREAMDATA"), *StreamFilePath));
+			PlayRainPack->ExternalMediaFiles.Add(TEXT("rain_external.stream"));
+
+			FHarkenCookClosureReport ExternalMediaClosure;
+			TestTrue(TEXT("closure succeeds with present external media"),
+				UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+					SingleRoot, PlatformName, false, ExternalMediaClosure));
+			TestEqual(TEXT("closure includes external media file"), ExternalMediaClosure.StagedUfsFiles.Num(), 5);
+			TestTrue(TEXT("external media entry kind is ExternalMedia"),
+				ExternalMediaClosure.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E)
+				{
+					return E.UfsRelativePath.EndsWith(TEXT("/rain_external.stream")) &&
+						E.Kind == EHarkenCookClosureFileKind::ExternalMedia;
+				}));
+
+			TestTrue(TEXT("deleted external stream fixture"), IFileManager::Get().Delete(*StreamFilePath));
+			FHarkenCookClosureReport MissingExternalReport;
+			TestFalse(TEXT("closure rejects missing external media file"),
+				UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+					SingleRoot, PlatformName, false, MissingExternalReport));
+			TestTrue(TEXT("missing external media report has errors"), MissingExternalReport.HasErrors());
+			PlayRainPack->ExternalMediaFiles.Empty();
+
+			// 3. Broken companion pairing is rejected.
+			const FString PlayRainJsonPath = FPaths::Combine(TempFullPubDir, TEXT("PlayRain.json"));
+			TestTrue(TEXT("deleted PlayRain.json"), IFileManager::Get().Delete(*PlayRainJsonPath));
+			FHarkenCookClosureReport MissingCompanionReport;
+			TestFalse(TEXT("closure rejects missing companion JSON"),
+				UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+					SingleRoot, PlatformName, false, MissingCompanionReport));
+			TestTrue(TEXT("missing companion report has errors"), MissingCompanionReport.HasErrors());
+
+			// Restore PlayRain.json and test stale pack rejection.
+			TestTrue(TEXT("restored PlayRain.json"),
+				IFileManager::Get().Copy(*PlayRainJsonPath, *FPaths::Combine(SampleFullDir, TEXT("PlayRain.json"))) == COPY_OK);
+			PlayRainPack->bStale = true;
+			FHarkenCookClosureReport StalePackReport;
+			TestFalse(TEXT("closure rejects stale pack"),
+				UHarkenAssetSyncLibrary::CollectPublishedDependencyClosureFromAssets(
+					SingleRoot, PlatformName, false, StalePackReport));
+			PlayRainPack->bStale = false;
+
+			// 4. Verify project production reference closure (/Game/Harken/Assets) across both Windows and macOS
+			//    including DirectoriesToAlwaysStageAsUFS config checks when present in the project.
+			if (IFileManager::Get().DirectoryExists(*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Assets"))) &&
+				IFileManager::Get().DirectoryExists(*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Published/Windows"))) &&
+				IFileManager::Get().DirectoryExists(*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Published/macOS"))))
+			{
+				FHarkenCookClosureReport WinReport;
+				TestTrue(TEXT("project /Game/Harken/Assets Windows Cook closure and UFS staging config valid"),
+					UHarkenAssetSyncLibrary::CollectPublishedDependencyClosure(TEXT("/Game/Harken/Assets"), TEXT("Windows"), true, WinReport));
+				TestFalse(TEXT("Windows closure excludes macOS files"),
+					WinReport.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.Contains(TEXT("macOS")); }));
+
+				FHarkenCookClosureReport MacReport;
+				TestTrue(TEXT("project /Game/Harken/Assets macOS Cook closure and UFS staging config valid"),
+					UHarkenAssetSyncLibrary::CollectPublishedDependencyClosure(TEXT("/Game/Harken/Assets"), TEXT("macOS"), true, MacReport));
+				TestFalse(TEXT("macOS closure excludes Windows files"),
+					MacReport.StagedUfsFiles.ContainsByPredicate([](const FHarkenCookClosureEntry& E) { return E.UfsRelativePath.Contains(TEXT("Windows")); }));
+			}
+		});
+
+		It("filters PIE hot-reload watcher files and checks paired directory readiness", [this]()
+		{
+			TestTrue(TEXT(".bytes file is relevant"), FHarkenPieHotReloadWatcher::IsRelevantPublishedFile(TEXT("/tmp/PlayRain.bytes")));
+			TestTrue(TEXT(".json file is relevant"), FHarkenPieHotReloadWatcher::IsRelevantPublishedFile(TEXT("/tmp/PlayRain.json")));
+			TestFalse(TEXT(".tmp file is ignored"), FHarkenPieHotReloadWatcher::IsRelevantPublishedFile(TEXT("/tmp/PlayRain.bytes.tmp")));
+			TestFalse(TEXT(".uasset file is ignored"), FHarkenPieHotReloadWatcher::IsRelevantPublishedFile(TEXT("/tmp/HP_PlayRain.uasset")));
+
+			const FString TempDir = FPaths::Combine(
+				FPaths::ProjectSavedDir(),
+				FString::Printf(TEXT("HarkenTestWatcher_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+			IFileManager::Get().MakeDirectory(*TempDir, true);
+			ON_SCOPE_EXIT
+			{
+				IFileManager::Get().DeleteDirectory(*TempDir, false, true);
+			};
+
+			FString Sig;
+			FString Reason;
+			TestFalse(TEXT("empty directory is not ready"),
+				FHarkenPieHotReloadWatcher::CheckPairedDirectoryReady(TempDir, Sig, Reason));
+
+			TestTrue(TEXT("wrote Init.bytes"), FFileHelper::SaveStringToFile(TEXT("INITBYTES"), *FPaths::Combine(TempDir, TEXT("Init.bytes"))));
+			TestFalse(TEXT("unpaired Init.bytes is not ready"),
+				FHarkenPieHotReloadWatcher::CheckPairedDirectoryReady(TempDir, Sig, Reason));
+
+			TestTrue(TEXT("wrote Init.json"), FFileHelper::SaveStringToFile(TEXT("{\"packMetadataVersion\":5}"), *FPaths::Combine(TempDir, TEXT("Init.json"))));
+			TestTrue(TEXT("paired Init files are ready"),
+				FHarkenPieHotReloadWatcher::CheckPairedDirectoryReady(TempDir, Sig, Reason));
+			TestFalse(TEXT("stability signature is non-empty"), Sig.IsEmpty());
+
+			// Benign non-Harken JSON without packMetadataVersion does not block readiness.
+			TestTrue(TEXT("wrote benign metadata.json"), FFileHelper::SaveStringToFile(TEXT("{\"note\":\"ok\"}"), *FPaths::Combine(TempDir, TEXT("metadata.json"))));
+			FString Sig2;
+			TestTrue(TEXT("benign non-Harken JSON does not mark directory incomplete"),
+				FHarkenPieHotReloadWatcher::CheckPairedDirectoryReady(TempDir, Sig2, Reason));
+
+			// Orphan Harken companion with packMetadataVersion marks directory incomplete.
+			TestTrue(TEXT("wrote orphan PlayRain.json"), FFileHelper::SaveStringToFile(TEXT("{\"packMetadataVersion\":5}"), *FPaths::Combine(TempDir, TEXT("PlayRain.json"))));
+			TestFalse(TEXT("orphan Harken companion marks directory incomplete"),
+				FHarkenPieHotReloadWatcher::CheckPairedDirectoryReady(TempDir, Sig2, Reason));
 		});
 	});
 }

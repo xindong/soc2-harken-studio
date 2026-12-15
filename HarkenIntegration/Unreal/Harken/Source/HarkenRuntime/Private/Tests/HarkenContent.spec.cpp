@@ -954,6 +954,327 @@ void FHarkenContentSpec::Define()
 			TestEqual(TEXT("OutputMode recovers to AudioMixer"), Stats.OutputMode, EHarkenOutputMode::AudioMixer);
 			TestFalse(TEXT("bUeUsingNullDevice clears on recovery"), Stats.bUeUsingNullDevice);
 		});
+
+		It("inspects packs sequentially with bounded peak buffer and reuses cached digests via chunked streaming", [this]()
+		{
+			const FString RelativeDir = FString::Printf(TEXT("Harken/Sample/%s"), *UHarkenSubsystem::GetDefaultPlatformDirectoryName());
+			const FString SourceFullDir = FPaths::Combine(FPaths::ProjectContentDir(), RelativeDir);
+			if (!IFileManager::Get().DirectoryExists(*SourceFullDir))
+			{
+				AddError(FString::Printf(TEXT("Required sample directory not found: %s"), *SourceFullDir));
+				return;
+			}
+
+			FHarkenInspectedDirectory Inspected;
+			FString Error;
+			if (!TestTrue(TEXT("InspectDirectory succeeded"), HarkenPackInspection::InspectDirectory(RelativeDir, Inspected, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			uint64 InitSize = 0;
+			uint64 MaxContentPackSize = 0;
+			uint64 TotalPackBytes = 0;
+			int32 ContentPackCount = 0;
+			for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+			{
+				TotalPackBytes += Pack.InspectedByteCount;
+				if (Pack.bInit)
+				{
+					InitSize = Pack.InspectedByteCount;
+				}
+				else
+				{
+					++ContentPackCount;
+					MaxContentPackSize = FMath::Max(MaxContentPackSize, Pack.InspectedByteCount);
+				}
+			}
+
+			TestTrue(TEXT("sample directory has at least two content packs"), ContentPackCount >= 2);
+			TestEqual(TEXT("sequential inspection peak buffer equals Init + largest single content pack"),
+				Inspected.PeakInspectBufferBytes, InitSize + MaxContentPackSize);
+			TestTrue(TEXT("peak buffer stays strictly below total directory pack bytes"),
+				Inspected.PeakInspectBufferBytes < TotalPackBytes);
+
+			FHarkenPackReuseCache Cache;
+			Cache.ProjectId = Inspected.ProjectId;
+			Cache.InitPackStableId = Inspected.InitPackStableId;
+			Cache.InitContentHash = Inspected.InitContentHash;
+			Cache.Variables = Inspected.Variables;
+			for (const FHarkenInspectedPack& Pack : Inspected.Packs)
+			{
+				Cache.PacksByLowerFileName.Add(Pack.PackFileName.ToLower(), Pack);
+			}
+
+			FHarkenInspectedDirectory CachedInspected;
+			if (!TestTrue(TEXT("cached InspectDirectory succeeded"),
+				HarkenPackInspection::InspectDirectory(RelativeDir, CachedInspected, Error, nullptr, &Cache)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestEqual(TEXT("unchanged cached inspection allocates zero full-file buffers"),
+				CachedInspected.PeakInspectBufferBytes, static_cast<uint64>(0));
+			TestEqual(TEXT("cached inspection preserves pack count"), CachedInspected.Packs.Num(), Inspected.Packs.Num());
+			for (const FHarkenInspectedPack& Pack : CachedInspected.Packs)
+			{
+				TestTrue(FString::Printf(TEXT("pack %s reused via chunked MD5 cache"), *Pack.PackFileName), Pack.bUnchangedFromCache);
+			}
+
+			std::atomic<bool> Abandoned(true);
+			FHarkenInspectedDirectory CancelledInspected;
+			TestFalse(TEXT("cancelled InspectDirectory aborts cleanly"),
+				HarkenPackInspection::InspectDirectory(RelativeDir, CancelledInspected, Error, &Abandoned));
+		});
+
+#if WITH_EDITOR
+		It("hot-reloads packs in-place, defers removal under live lease/firing, and rolls back on corrupt files", [this]()
+		{
+			FString RelativeDir;
+			FString VirtualDir;
+			FString SamplePlayRainGuid;
+			FString SampleStopRainGuid;
+			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, SamplePlayRainGuid, SampleStopRainGuid))
+			{
+				AddError(TEXT("Required Harken/Sample directory was not found."));
+				return;
+			}
+			const FString SourceFullDir = FPaths::ConvertRelativePathToFull(VirtualDir);
+
+			const FString HotReloadTempDir = FPaths::ConvertRelativePathToFull(FPaths::Combine(
+				FPaths::ProjectSavedDir(),
+				FString::Printf(TEXT("HarkenTestHotReload_%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits))));
+			IFileManager::Get().MakeDirectory(*HotReloadTempDir, true);
+			ON_SCOPE_EXIT
+			{
+				IFileManager::Get().DeleteDirectory(*HotReloadTempDir, false, true);
+			};
+
+			TArray<FString> SourceFiles;
+			IFileManager::Get().FindFiles(SourceFiles, *FPaths::Combine(SourceFullDir, TEXT("*")), true, false);
+			for (const FString& FileName : SourceFiles)
+			{
+				TestTrue(FString::Printf(TEXT("copied sample file %s"), *FileName),
+					IFileManager::Get().Copy(*FPaths::Combine(HotReloadTempDir, FileName), *FPaths::Combine(SourceFullDir, FileName)) == COPY_OK);
+			}
+
+			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GetTransientPackage());
+			TestGameInstance->AddToRoot();
+			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
+			Subsystem->AddToRoot();
+			Subsystem->SetNullAudioModeOverride(true);
+			ON_SCOPE_EXIT
+			{
+				Subsystem->StopSession();
+				Subsystem->SetNullAudioModeOverride(TOptional<bool>());
+				Subsystem->RemoveFromRoot();
+				TestGameInstance->RemoveFromRoot();
+			};
+
+			FString Error;
+			if (!TestTrue(TEXT("StartSession succeeded in Null audio mode for hot-reload"), Subsystem->StartSession(Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			FHarkenPackLeaseHandle Lease;
+			if (!TestTrue(TEXT("AcquirePackDirectoryLease succeeded"),
+				Subsystem->AcquirePackDirectoryLease(TestGameInstance, HotReloadTempDir, Lease, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			const FHarkenOutputStats BaselineStats = Subsystem->GetOutputStats();
+			const int64 InitialRev = BaselineStats.ActiveSetRevision;
+			const FString InitialIdentity = BaselineStats.ContentIdentity;
+			TestEqual(TEXT("active content ready"), BaselineStats.ContentState, EHarkenContentState::Ready);
+
+			// Start an explicit firing so live-firing protection is exercised.
+			FHarkenFiringHandle Firing;
+			if (!TestTrue(TEXT("PostActionByIdWithHandle succeeded"),
+				Subsystem->PostActionByIdWithHandle(SamplePlayRainGuid, FHarkenEmitterHandle(), TestGameInstance, Firing, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			auto WaitUntilDrained = [Subsystem](TFunctionRef<bool()> Predicate, double TimeoutSeconds = 1.5) -> bool
+			{
+				const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
+				while (FPlatformTime::Seconds() < Deadline)
+				{
+					FTSTicker::GetCoreTicker().Tick(0.01f);
+					Subsystem->RunMaintenancePass();
+					if (Predicate())
+					{
+						return true;
+					}
+					FPlatformProcess::Sleep(0.01f);
+				}
+				FTSTicker::GetCoreTicker().Tick(0.01f);
+				Subsystem->RunMaintenancePass();
+				return Predicate();
+			};
+
+			// 1. No-op hot-reload leaves revision untouched.
+			bool bDeferred = false;
+			TestTrue(TEXT("no-op hot-reload succeeds"), Subsystem->HotReloadActivePackDirectory(Error, &bDeferred));
+			TestFalse(TEXT("no-op hot-reload is not deferred"), bDeferred);
+			TestEqual(TEXT("no-op hot-reload keeps revision"), Subsystem->GetOutputStats().ActiveSetRevision, InitialRev);
+
+			// 2. Corrupt pack hot-reload fails and retains previous active content intact.
+			const FString PlayRainBytesPath = FPaths::Combine(HotReloadTempDir, TEXT("PlayRain.bytes"));
+			TArray<uint8> Junk;
+			Junk.Init(0xAB, 64);
+			TestTrue(TEXT("wrote corrupt PlayRain.bytes"), FFileHelper::SaveArrayToFile(Junk, *PlayRainBytesPath));
+			AddExpectedError(TEXT("Harken hot-reload inspection failed"), EAutomationExpectedErrorFlags::Contains, 1);
+			TestFalse(TEXT("corrupt pack hot-reload fails"), Subsystem->HotReloadActivePackDirectory(Error, &bDeferred));
+			TestFalse(TEXT("corrupt pack hot-reload records error"), Subsystem->GetLastHotReloadError().IsEmpty());
+			TestEqual(TEXT("previous content remains Ready after failed hot-reload"),
+				Subsystem->GetContentState(), EHarkenContentState::Ready);
+			TestEqual(TEXT("previous revision retained after failed hot-reload"),
+				Subsystem->GetOutputStats().ActiveSetRevision, InitialRev);
+			TestEqual(TEXT("previous identity retained after failed hot-reload"),
+				Subsystem->GetOutputStats().ContentIdentity, InitialIdentity);
+			TestTrue(TEXT("previous firing remains queryable after failed hot-reload"),
+				Subsystem->IsActionFiringActive(Firing));
+
+			// Restore PlayRain.bytes.
+			TestTrue(TEXT("restored PlayRain.bytes"),
+				IFileManager::Get().Copy(*PlayRainBytesPath, *FPaths::Combine(SourceFullDir, TEXT("PlayRain.bytes"))) == COPY_OK);
+
+			// 3. Removing an active pack while lease + live firing are active defers hot-reload until idle.
+			const FString StopRainBytesPath = FPaths::Combine(HotReloadTempDir, TEXT("StopRain.bytes"));
+			const FString StopRainJsonPath = FPaths::Combine(HotReloadTempDir, TEXT("StopRain.json"));
+			TestTrue(TEXT("deleted StopRain.bytes"), IFileManager::Get().Delete(*StopRainBytesPath));
+			TestTrue(TEXT("deleted StopRain.json"), IFileManager::Get().Delete(*StopRainJsonPath));
+
+			bDeferred = false;
+			TestTrue(TEXT("pack removal under active lease defers cleanly"),
+				Subsystem->HotReloadActivePackDirectory(Error, &bDeferred));
+			TestTrue(TEXT("hot-reload flagged as deferred"), bDeferred);
+			TestTrue(TEXT("subsystem tracks pending deferred hot-reload"), Subsystem->HasPendingDeferredHotReload());
+			TestEqual(TEXT("revision unchanged while deferred"), Subsystem->GetOutputStats().ActiveSetRevision, InitialRev);
+
+			// Release live firing and lease; wait for Core firing to reach terminal state and drain.
+			TestTrue(TEXT("StopActionFiring succeeded"), Subsystem->StopActionFiring(Firing, 0, Error));
+			TestTrue(TEXT("ReleaseActionFiring succeeded"), Subsystem->ReleaseActionFiring(Firing, Error));
+			TestTrue(TEXT("ReleasePackLease succeeded"), Subsystem->ReleasePackLease(Lease, Error));
+			TestTrue(TEXT("firings and leases drained cleanly"),
+				WaitUntilDrained([Subsystem]()
+				{
+					const FHarkenOutputStats S = Subsystem->GetOutputStats();
+					return S.ActivePackLeaseCount == 0 && S.ActiveFiringCount == 0 && S.AutoReapFiringCount == 0;
+				}, 1.5));
+
+			// 3b. Deferred hot-reload auto-applies once a live firing drains on a non-unloading pack set.
+			TestTrue(TEXT("restored StopRain.bytes for deferred apply check"),
+				IFileManager::Get().Copy(*StopRainBytesPath, *FPaths::Combine(SourceFullDir, TEXT("StopRain.bytes"))) == COPY_OK);
+			TestTrue(TEXT("restored StopRain.json for deferred apply check"),
+				IFileManager::Get().Copy(*StopRainJsonPath, *FPaths::Combine(SourceFullDir, TEXT("StopRain.json"))) == COPY_OK);
+			if (!TestTrue(TEXT("ActivatePackDirectory succeeded for deferred apply check"),
+				Subsystem->ActivatePackDirectory(HotReloadTempDir, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			const int64 RevBeforeDeferredApply = Subsystem->GetOutputStats().ActiveSetRevision;
+			const int32 ReloadsBeforeDeferredApply = Subsystem->GetHotReloadCount();
+			FHarkenFiringHandle DeferredFiring;
+			if (!TestTrue(TEXT("PostActionByIdWithHandle succeeded for deferred apply check"),
+				Subsystem->PostActionByIdWithHandle(SamplePlayRainGuid, FHarkenEmitterHandle(), TestGameInstance, DeferredFiring, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestTrue(TEXT("deleted StopRain.bytes for deferred apply check"), IFileManager::Get().Delete(*StopRainBytesPath));
+			TestTrue(TEXT("deleted StopRain.json for deferred apply check"), IFileManager::Get().Delete(*StopRainJsonPath));
+			bDeferred = false;
+			TestTrue(TEXT("pack removal under live firing defers"), Subsystem->HotReloadActivePackDirectory(Error, &bDeferred));
+			TestTrue(TEXT("deferred flag set under live firing"), bDeferred);
+			TestTrue(TEXT("HasPendingDeferredHotReload is true"), Subsystem->HasPendingDeferredHotReload());
+			TestEqual(TEXT("revision held while live firing active"),
+				Subsystem->GetOutputStats().ActiveSetRevision, RevBeforeDeferredApply);
+
+			TestTrue(TEXT("StopActionFiring for deferred apply check"), Subsystem->StopActionFiring(DeferredFiring, 0, Error));
+			TestTrue(TEXT("ReleaseActionFiring for deferred apply check"), Subsystem->ReleaseActionFiring(DeferredFiring, Error));
+			TestTrue(TEXT("deferred hot-reload auto-applied once firing drained"),
+				WaitUntilDrained([Subsystem, RevBeforeDeferredApply]()
+				{
+					return !Subsystem->HasPendingDeferredHotReload() &&
+						Subsystem->GetOutputStats().ActiveSetRevision > RevBeforeDeferredApply;
+				}, 1.5));
+			TestEqual(TEXT("deferred hot-reload incremented HotReloadCount"),
+				Subsystem->GetHotReloadCount(), ReloadsBeforeDeferredApply + 1);
+
+			// 4. Acquire lease on reduced pack set, add StopRain back, and verify async in-place hot-reload.
+			if (!TestTrue(TEXT("acquired lease on reduced pack set"),
+				Subsystem->AcquirePackDirectoryLease(TestGameInstance, HotReloadTempDir, Lease, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			const int64 RevBeforeAdd = Subsystem->GetOutputStats().ActiveSetRevision;
+			const int32 ReloadCountBeforeAdd = Subsystem->GetHotReloadCount();
+
+			TestTrue(TEXT("restored StopRain.bytes"),
+				IFileManager::Get().Copy(*StopRainBytesPath, *FPaths::Combine(SourceFullDir, TEXT("StopRain.bytes"))) == COPY_OK);
+			TestTrue(TEXT("restored StopRain.json"),
+				IFileManager::Get().Copy(*StopRainJsonPath, *FPaths::Combine(SourceFullDir, TEXT("StopRain.json"))) == COPY_OK);
+
+			bool bAsyncCallbackFired = false;
+			bool bAsyncSucceeded = false;
+			bool bAsyncDeferred = false;
+			const FDelegateHandle ReloadHandle = Subsystem->OnContentHotReloaded().AddLambda(
+				[&](bool bOk, bool bDef, const FString&)
+				{
+					bAsyncCallbackFired = true;
+					bAsyncSucceeded = bOk;
+					bAsyncDeferred = bDef;
+				});
+			ON_SCOPE_EXIT
+			{
+				Subsystem->OnContentHotReloaded().Remove(ReloadHandle);
+			};
+
+			TestTrue(TEXT("HotReloadActivePackDirectoryAsync started"), Subsystem->HotReloadActivePackDirectoryAsync(Error));
+			const double Deadline = FPlatformTime::Seconds() + 3.0;
+			while (!bAsyncCallbackFired && FPlatformTime::Seconds() < Deadline)
+			{
+				FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+				FTSTicker::GetCoreTicker().Tick(0.01f);
+				FPlatformProcess::Sleep(0.01f);
+			}
+			FTaskGraphInterface::Get().ProcessThreadUntilIdle(ENamedThreads::GameThread);
+
+			TestTrue(TEXT("async hot-reload callback fired"), bAsyncCallbackFired);
+			TestTrue(TEXT("async hot-reload succeeded"), bAsyncSucceeded);
+			TestFalse(TEXT("in-place addition hot-reload was not deferred"), bAsyncDeferred);
+			TestTrue(TEXT("ActiveSetRevision incremented on hot-reload"),
+				Subsystem->GetOutputStats().ActiveSetRevision > RevBeforeAdd);
+			TestEqual(TEXT("HotReloadCount incremented"), Subsystem->GetHotReloadCount(), ReloadCountBeforeAdd + 1);
+			TestEqual(TEXT("existing lease remained intact across in-place hot-reload"),
+				Subsystem->GetOutputStats().ActivePackLeaseCount, 1);
+			TestEqual(TEXT("0 failed render calls across hot-reload"),
+				Subsystem->GetOutputStats().FailedRenderCalls, static_cast<int64>(0));
+			TestEqual(TEXT("0 deadline misses across hot-reload"),
+				Subsystem->GetOutputStats().DeadlineMissQuanta, static_cast<int64>(0));
+
+			// 5. Verify content-relative UFS directories (not only absolute paths) hot-reload cleanly.
+			TestTrue(TEXT("ReleasePackLease before content-relative hot-reload check"),
+				Subsystem->ReleasePackLease(Lease, Error));
+			TestTrue(TEXT("ActivatePackDirectory on content-relative path"),
+				Subsystem->ActivatePackDirectory(RelativeDir, Error));
+			bool bRelDeferred = false;
+			TestTrue(TEXT("HotReloadActivePackDirectory succeeds on content-relative path"),
+				Subsystem->HotReloadActivePackDirectory(Error, &bRelDeferred));
+			TestFalse(TEXT("content-relative no-op hot-reload is not deferred"), bRelDeferred);
+		});
+#endif // WITH_EDITOR
 	});
 }
 

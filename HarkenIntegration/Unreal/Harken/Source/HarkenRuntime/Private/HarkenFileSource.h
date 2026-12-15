@@ -47,6 +47,16 @@ namespace HarkenFileSource
 	// Lists regular file names (not directories) in a UFS directory, sorted deterministically.
 	bool ListDirectoryFiles(const FString& VirtualDirectory, TArray<FString>& OutFileNames, FString& OutError);
 
+	// Streams a UFS file in bounded 64 KiB chunks to compute its byte length and MD5 digest
+	// without allocating a full-file buffer. Polls Abandoned between chunks.
+	bool ComputeFileDigest(const FString& VirtualPath, uint64& OutByteCount, FString& OutMd5Digest,
+		FString& OutError, const std::atomic<bool>* Abandoned = nullptr);
+
+	// Reads a UFS file in bounded chunks while computing its MD5 digest in the same pass,
+	// polling Abandoned between chunks so cancelled async loads stop promptly.
+	bool ReadFileBytesAndDigest(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutMd5Digest,
+		FString& OutError, const std::atomic<bool>* Abandoned = nullptr);
+
 	// Reads a UFS file in bounded chunks, polling Abandoned between chunks so cancelled async loads stop promptly.
 	bool ReadFileBytes(const FString& VirtualPath, TArray<uint8>& OutBytes, FString& OutError,
 		const std::atomic<bool>* Abandoned = nullptr);
