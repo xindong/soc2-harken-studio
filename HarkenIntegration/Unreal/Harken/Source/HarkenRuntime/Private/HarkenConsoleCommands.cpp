@@ -72,14 +72,28 @@ const TCHAR* ContentStateText(EHarkenContentState State)
 	}
 }
 
+const TCHAR* OutputModeText(EHarkenOutputMode Mode)
+{
+	switch (Mode)
+	{
+	case EHarkenOutputMode::None: return TEXT("None");
+	case EHarkenOutputMode::AudioMixer: return TEXT("AudioMixer");
+	case EHarkenOutputMode::CommandLineNull: return TEXT("CommandLineNull");
+	case EHarkenOutputMode::UeNullFallback: return TEXT("UeNullFallback");
+	default: return TEXT("Unknown");
+	}
+}
+
 void LogStats(const UHarkenSubsystem* Subsystem, const TCHAR* Tag)
 {
 	const FHarkenOutputStats Stats = Subsystem->GetOutputStats();
 	UE_LOG(LogHarken, Display,
-		TEXT("[%s] session=%s content=%s gen=%d rate=%d ch=%d block=%d lead=%d dir=[%s] format=%d..%d renderCalls=%lld failed=%lld frames=%lld updates=%lld maxUpdateMs=%.1f counters=%d miss=%lld late=%lld drops=%lld lastError=[%s]"),
+		TEXT("[%s] session=%s content=%s output=%s ueNull=%d gen=%d rate=%d ch=%d block=%d lead=%d dir=[%s] format=%d..%d renderCalls=%lld failed=%lld frames=%lld updates=%lld maxUpdateMs=%.1f counters=%d miss=%lld late=%lld drops=%lld lastError=[%s]"),
 		Tag,
 		SessionStateText(Stats.SessionState),
 		ContentStateText(Stats.ContentState),
+		OutputModeText(Stats.OutputMode),
+		Stats.bUeUsingNullDevice ? 1 : 0,
 		Stats.SessionGeneration,
 		Stats.SessionSampleRate,
 		Stats.SessionChannels,

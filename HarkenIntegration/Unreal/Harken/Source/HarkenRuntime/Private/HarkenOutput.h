@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/Runnable.h"
 #include "Sound/SoundGenerator.h"
 #include "Sound/SoundWaveProcedural.h"
 
@@ -8,7 +9,16 @@
 
 #include "HarkenOutput.generated.h"
 
+class FEvent;
+class FRunnableThread;
 struct FHarkenNative;
+
+namespace Audio
+{
+class IAudioMixerPlatformInterface;
+}
+
+bool HarkenIsMixerPlatformUsingNullDevice(const Audio::IAudioMixerPlatformInterface* Platform);
 
 struct FHarkenOutputGate
 {
@@ -39,6 +49,33 @@ struct FHarkenOutputGate
 	std::atomic<int32> GeneratorFramesPerCallback{0};
 
 	void Close();
+	int32 RenderBlock(float* OutAudio, int32 NumSamples, int32 NumChannels);
+};
+
+// Self-paced null audio pull thread used when explicit -HarkenNullAudio mode is enabled:
+// drives Vn_RenderHostOutput through FHarkenOutputGate and discards the rendered PCM so
+// scheduling, mixing, and firing/seek completion callbacks run without a physical audio device.
+class FHarkenNullPullThread final : public FRunnable
+{
+public:
+	FHarkenNullPullThread(TSharedRef<FHarkenOutputGate, ESPMode::ThreadSafe> InGate,
+		int32 InSampleRate, int32 InNumChannels, int32 InPullFrames);
+	virtual ~FHarkenNullPullThread() override;
+
+	virtual uint32 Run() override;
+	virtual void Stop() override;
+
+	bool IsRunning() const { return Thread != nullptr; }
+
+private:
+	TSharedRef<FHarkenOutputGate, ESPMode::ThreadSafe> Gate;
+	int32 SampleRate = 48000;
+	int32 NumChannels = 2;
+	int32 PullFrames = 512;
+	TArray<float> DiscardBuffer;
+	FEvent* Wake = nullptr;
+	FRunnableThread* Thread = nullptr;
+	std::atomic<bool> bStopRequested{false};
 };
 
 class FHarkenSoundGenerator final : public ISoundGenerator

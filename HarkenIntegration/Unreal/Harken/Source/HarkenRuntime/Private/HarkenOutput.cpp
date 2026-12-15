@@ -1,8 +1,10 @@
 #include "HarkenOutput.h"
 
 #include "Audio.h"
+#include "HAL/Event.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
+#include "HAL/RunnableThread.h"
 #include "HarkenNative.h"
 
 namespace
@@ -29,6 +31,114 @@ void FHarkenOutputGate::Close()
 	}
 }
 
+int32 FHarkenOutputGate::RenderBlock(float* OutAudio, int32 NumSamples, int32 NumChannels)
+{
+	const int32 Frames = NumChannels > 0 ? NumSamples / NumChannels : 0;
+	int32 RenderedSamples = 0;
+
+	InFlight.fetch_add(1, std::memory_order_seq_cst);
+	if (Frames > 0 && bOpen.load(std::memory_order_seq_cst))
+	{
+		const uint64 Start = FPlatformTime::Cycles64();
+		const VnResult Result = Native->RenderHostOutput(
+			OutAudio, static_cast<uint32>(Frames), static_cast<uint32>(NumChannels));
+		const int32 Micros = static_cast<int32>(
+			FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start) * 1000.0);
+
+		RenderCalls.fetch_add(1, std::memory_order_relaxed);
+		LastRequestFrames.store(Frames, std::memory_order_relaxed);
+		StoreMin(MinRequestFrames, Frames);
+		StoreMax(MaxRequestFrames, Frames);
+		LastRenderMicros.store(Micros, std::memory_order_relaxed);
+		StoreMax(MaxRenderMicros, Micros);
+		if (Result == VN_OK)
+		{
+			RenderedSamples = Frames * NumChannels;
+			RenderedFrames.fetch_add(Frames, std::memory_order_relaxed);
+		}
+		else
+		{
+			FailedRenderCalls.fetch_add(1, std::memory_order_relaxed);
+			FaultResult.store(static_cast<int32>(Result), std::memory_order_relaxed);
+			FaultKind.store(FaultRender, std::memory_order_relaxed);
+			bFaulted.store(true, std::memory_order_release);
+			bOpen.store(false, std::memory_order_seq_cst);
+		}
+	}
+	InFlight.fetch_sub(1, std::memory_order_seq_cst);
+
+	if (RenderedSamples < NumSamples)
+	{
+		FMemory::Memzero(OutAudio + RenderedSamples, sizeof(float) * (NumSamples - RenderedSamples));
+	}
+	return NumSamples;
+}
+
+FHarkenNullPullThread::FHarkenNullPullThread(TSharedRef<FHarkenOutputGate, ESPMode::ThreadSafe> InGate,
+	int32 InSampleRate, int32 InNumChannels, int32 InPullFrames)
+	: Gate(MoveTemp(InGate))
+	, SampleRate(FMath::Max(InSampleRate, 8000))
+	, NumChannels(FMath::Max(InNumChannels, 1))
+	, PullFrames(FMath::Max(InPullFrames, 64))
+	, Wake(FPlatformProcess::GetSynchEventFromPool(false))
+{
+	DiscardBuffer.SetNumZeroed(PullFrames * NumChannels);
+	Gate->GeneratorSampleRate.store(SampleRate, std::memory_order_relaxed);
+	Gate->GeneratorChannels.store(NumChannels, std::memory_order_relaxed);
+	Gate->GeneratorFramesPerCallback.store(PullFrames, std::memory_order_relaxed);
+	Thread = FRunnableThread::Create(this, TEXT("HarkenNullPull"), 0, TPri_AboveNormal);
+}
+
+FHarkenNullPullThread::~FHarkenNullPullThread()
+{
+	Stop();
+	if (Thread != nullptr)
+	{
+		Thread->WaitForCompletion();
+		delete Thread;
+		Thread = nullptr;
+	}
+	if (Wake != nullptr)
+	{
+		FPlatformProcess::ReturnSynchEventToPool(Wake);
+		Wake = nullptr;
+	}
+}
+
+void FHarkenNullPullThread::Stop()
+{
+	bStopRequested.store(true, std::memory_order_seq_cst);
+	if (Wake != nullptr)
+	{
+		Wake->Trigger();
+	}
+}
+
+uint32 FHarkenNullPullThread::Run()
+{
+	const double BlockDurationSeconds = static_cast<double>(PullFrames) / static_cast<double>(SampleRate);
+	double NextDeadlineSeconds = FPlatformTime::Seconds();
+
+	while (!bStopRequested.load(std::memory_order_seq_cst))
+	{
+		Gate->RenderBlock(DiscardBuffer.GetData(), DiscardBuffer.Num(), NumChannels);
+
+		NextDeadlineSeconds += BlockDurationSeconds;
+		const double NowSeconds = FPlatformTime::Seconds();
+		const double RemainingSeconds = NextDeadlineSeconds - NowSeconds;
+		if (RemainingSeconds > 0.0005)
+		{
+			Wake->Wait(FTimespan::FromSeconds(RemainingSeconds));
+		}
+		else if (RemainingSeconds < -BlockDurationSeconds * 4.0)
+		{
+			// Avoid unbounded catch-up bursts after debugger pauses or OS stalls.
+			NextDeadlineSeconds = NowSeconds;
+		}
+	}
+	return 0;
+}
+
 FHarkenSoundGenerator::FHarkenSoundGenerator(TSharedRef<FHarkenOutputGate, ESPMode::ThreadSafe> InGate, int32 InNumChannels)
 	: Gate(MoveTemp(InGate))
 	, NumChannels(InNumChannels)
@@ -37,45 +147,7 @@ FHarkenSoundGenerator::FHarkenSoundGenerator(TSharedRef<FHarkenOutputGate, ESPMo
 
 int32 FHarkenSoundGenerator::OnGenerateAudio(float* OutAudio, int32 NumSamples)
 {
-	const int32 Frames = NumChannels > 0 ? NumSamples / NumChannels : 0;
-	int32 RenderedSamples = 0;
-
-	Gate->InFlight.fetch_add(1, std::memory_order_seq_cst);
-	if (Frames > 0 && Gate->bOpen.load(std::memory_order_seq_cst))
-	{
-		const uint64 Start = FPlatformTime::Cycles64();
-		const VnResult Result = Gate->Native->RenderHostOutput(
-			OutAudio, static_cast<uint32>(Frames), static_cast<uint32>(NumChannels));
-		const int32 Micros = static_cast<int32>(
-			FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - Start) * 1000.0);
-
-		Gate->RenderCalls.fetch_add(1, std::memory_order_relaxed);
-		Gate->LastRequestFrames.store(Frames, std::memory_order_relaxed);
-		StoreMin(Gate->MinRequestFrames, Frames);
-		StoreMax(Gate->MaxRequestFrames, Frames);
-		Gate->LastRenderMicros.store(Micros, std::memory_order_relaxed);
-		StoreMax(Gate->MaxRenderMicros, Micros);
-		if (Result == VN_OK)
-		{
-			RenderedSamples = Frames * NumChannels;
-			Gate->RenderedFrames.fetch_add(Frames, std::memory_order_relaxed);
-		}
-		else
-		{
-			Gate->FailedRenderCalls.fetch_add(1, std::memory_order_relaxed);
-			Gate->FaultResult.store(static_cast<int32>(Result), std::memory_order_relaxed);
-			Gate->FaultKind.store(FHarkenOutputGate::FaultRender, std::memory_order_relaxed);
-			Gate->bFaulted.store(true, std::memory_order_release);
-			Gate->bOpen.store(false, std::memory_order_seq_cst);
-		}
-	}
-	Gate->InFlight.fetch_sub(1, std::memory_order_seq_cst);
-
-	if (RenderedSamples < NumSamples)
-	{
-		FMemory::Memzero(OutAudio + RenderedSamples, sizeof(float) * (NumSamples - RenderedSamples));
-	}
-	return NumSamples;
+	return Gate->RenderBlock(OutAudio, NumSamples, NumChannels);
 }
 
 bool FHarkenSoundGenerator::IsFinished() const

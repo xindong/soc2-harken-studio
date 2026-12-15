@@ -2,6 +2,7 @@
 
 #include "HarkenAssets.h"
 #include "HarkenFileSource.h"
+#include "HarkenOutput.h"
 #include "HarkenPackInspection.h"
 #include "HarkenSpatial.h"
 #include "HarkenSubsystem.h"
@@ -9,6 +10,8 @@
 
 #include "Async/TaskGraphInterfaces.h"
 #include "AudioDevice.h"
+#include "AudioMixer.h"
+#include "Containers/Ticker.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
@@ -199,7 +202,8 @@ void FHarkenContentSpec::Define()
 				}
 				return;
 			}
-			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			if (!UHarkenSubsystem::IsNullAudioCommandLineEnabled()
+				&& (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid()))
 			{
 				if (bProjectHasSamples)
 				{
@@ -404,7 +408,8 @@ void FHarkenContentSpec::Define()
 				}
 				return;
 			}
-			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			if (!UHarkenSubsystem::IsNullAudioCommandLineEnabled()
+				&& (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid()))
 			{
 				if (bProjectHasSamples)
 				{
@@ -724,6 +729,230 @@ void FHarkenContentSpec::Define()
 				TestEqual(TEXT("still no rooted objects under GameInstance after session restart"),
 					RootedUnderGameInstance, 0);
 			}
+		});
+	});
+
+	Describe("Null audio output mode and passive UE NullDevice diagnostics", [this]()
+	{
+		It("runs full scheduling, rendering, and firing completion callbacks in Null audio mode without a physical device", [this]()
+		{
+			const bool bProjectHasSamples = IFileManager::Get().DirectoryExists(
+				*FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Harken/Sample")));
+			FString RelativeDir;
+			FString VirtualDir;
+			FString PlayRainGuid;
+			FString StopRainGuid;
+			if (!FindStagedSampleDirectory(RelativeDir, VirtualDir, PlayRainGuid, StopRainGuid))
+			{
+				if (bProjectHasSamples)
+				{
+					AddError(FString::Printf(TEXT("Expected staged sample directory %s is missing or incomplete."), *RelativeDir));
+				}
+				else
+				{
+					AddInfo(TEXT("No staged sample directory available; skipping Null audio mode test."));
+				}
+				return;
+			}
+
+			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
+			TestGameInstance->AddToRoot();
+			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
+			Subsystem->AddToRoot();
+			Subsystem->SetNullAudioModeOverride(true);
+			ON_SCOPE_EXIT
+			{
+				Subsystem->StopSession();
+				Subsystem->SetNullAudioModeOverride(TOptional<bool>());
+				Subsystem->RemoveFromRoot();
+				TestGameInstance->RemoveFromRoot();
+			};
+
+			FString Error;
+			if (!TestTrue(TEXT("StartSession succeeded in Null audio mode"), Subsystem->StartSession(Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			const FHarkenOutputStats InitStats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("Null mode session is Running"), InitStats.SessionState, EHarkenSessionState::Running);
+			TestEqual(TEXT("Null mode OutputMode is CommandLineNull"), InitStats.OutputMode, EHarkenOutputMode::CommandLineNull);
+			TestTrue(TEXT("bNullAudioCommandLineActive is true"), InitStats.bNullAudioCommandLineActive);
+			TestFalse(TEXT("bUeUsingNullDevice is false in explicit Null mode"), InitStats.bUeUsingNullDevice);
+			TestEqual(TEXT("Null mode does not bind an Unreal AudioDeviceId"), InitStats.AudioDeviceId, 0);
+			TestEqual(TEXT("Null mode uses 48000 Hz host rate"), InitStats.SessionSampleRate, 48000);
+			TestEqual(TEXT("Null mode uses stereo channels"), InitStats.SessionChannels, 2);
+			TestEqual(TEXT("Null pull thread populates GeneratorSampleRate"), InitStats.GeneratorSampleRate, 48000);
+			TestEqual(TEXT("Null pull thread populates GeneratorFramesPerCallback"), InitStats.GeneratorFramesPerCallback, 512);
+
+			if (!TestTrue(TEXT("ActivatePackDirectory succeeded in Null audio mode"),
+				Subsystem->ActivatePackDirectory(RelativeDir, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			auto WaitUntil = [Subsystem](TFunctionRef<bool()> Predicate, double TimeoutSeconds = 1.5) -> bool
+			{
+				const double Deadline = FPlatformTime::Seconds() + TimeoutSeconds;
+				while (FPlatformTime::Seconds() < Deadline)
+				{
+					FTSTicker::GetCoreTicker().Tick(0.01f);
+					Subsystem->RunMaintenancePass();
+					if (Predicate())
+					{
+						return true;
+					}
+					FPlatformProcess::Sleep(0.01f);
+				}
+				FTSTicker::GetCoreTicker().Tick(0.01f);
+				Subsystem->RunMaintenancePass();
+				return Predicate();
+			};
+
+			// Submit explicit firing and confirm self-paced pull thread advances Core rendering and updates.
+			FHarkenFiringHandle ExplicitFiring;
+			if (!TestTrue(TEXT("PostActionByIdWithHandle succeeded in Null mode"),
+				Subsystem->PostActionByIdWithHandle(PlayRainGuid, FHarkenEmitterHandle(), nullptr, ExplicitFiring, Error)))
+			{
+				AddError(Error);
+				return;
+			}
+			TestTrue(TEXT("Null pull thread rendered audio blocks and ran updates without physical device"),
+				WaitUntil([Subsystem]()
+				{
+					const FHarkenOutputStats S = Subsystem->GetOutputStats();
+					return S.RenderCalls >= 5 && S.RenderedFrames >= 5 * 512 && S.UpdateCalls >= 5;
+				}, 1.5));
+
+			const FHarkenOutputStats RenderStats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("0 failed render calls in Null mode"), RenderStats.FailedRenderCalls, static_cast<int64>(0));
+			TestEqual(TEXT("0 deadline misses in Null mode"), RenderStats.DeadlineMissQuanta, static_cast<int64>(0));
+			TestEqual(TEXT("0 late events in Null mode"), RenderStats.LateConsumedEvents, static_cast<int64>(0));
+			TestEqual(TEXT("0 notification drops in Null mode"), RenderStats.NotificationDrops, static_cast<int64>(0));
+			TestTrue(TEXT("no error in Null mode"), RenderStats.LastError.IsEmpty());
+
+			FHarkenFiringInfo FiringInfo;
+			TestTrue(TEXT("QueryActionFiring succeeds in Null mode"), Subsystem->QueryActionFiring(ExplicitFiring, FiringInfo, Error));
+			TestEqual(TEXT("queried ActionId matches PlayRain"), FiringInfo.ActionId, FHarkenObjectId(PlayRainGuid));
+
+			// Suspend closes the output gate so the Null pull thread stops advancing RenderCalls until Resume.
+			Subsystem->SuspendSession();
+			TestEqual(TEXT("Null session suspended"), Subsystem->GetSessionState(), EHarkenSessionState::Suspended);
+			const int64 CallsAtSuspend = Subsystem->GetOutputStats().RenderCalls;
+			FPlatformProcess::Sleep(0.06f);
+			TestEqual(TEXT("Null pull thread does not render while suspended"),
+				Subsystem->GetOutputStats().RenderCalls, CallsAtSuspend);
+			Subsystem->ResumeSession();
+			TestEqual(TEXT("Null session resumed"), Subsystem->GetSessionState(), EHarkenSessionState::Running);
+			TestTrue(TEXT("Null pull thread resumes rendering after ResumeSession"),
+				WaitUntil([Subsystem, CallsAtSuspend]()
+				{
+					return Subsystem->GetOutputStats().RenderCalls > CallsAtSuspend + 2;
+				}, 1.0));
+
+			// Stop explicit firing and verify fire-and-forget completion auto-reap callback pipeline in Null mode.
+			TestTrue(TEXT("StopActionFiring succeeded in Null mode"), Subsystem->StopActionFiring(ExplicitFiring, 0, Error));
+			TestTrue(TEXT("ReleaseActionFiring succeeded in Null mode"), Subsystem->ReleaseActionFiring(ExplicitFiring, Error));
+			TestTrue(TEXT("fire-and-forget PlayRain succeeded in Null mode"), Subsystem->PostAction(PlayRainGuid, Error));
+			TestTrue(TEXT("fire-and-forget StopRain succeeded in Null mode"), Subsystem->PostAction(StopRainGuid, Error));
+			TestTrue(TEXT("auto-reap completed terminal fire-and-forget handles in Null mode"),
+				WaitUntil([Subsystem]()
+				{
+					return Subsystem->GetOutputStats().AutoReapFiringCount == 0;
+				}, 1.5));
+
+			Subsystem->StopSession();
+			const FHarkenOutputStats StoppedStats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("stopped Null session reports OutputMode None"), StoppedStats.OutputMode, EHarkenOutputMode::None);
+			TestFalse(TEXT("stopped Null session clears bNullAudioCommandLineActive"), StoppedStats.bNullAudioCommandLineActive);
+			TestEqual(TEXT("0 active firings after StopSession"), StoppedStats.ActiveFiringCount, 0);
+			TestEqual(TEXT("0 auto-reap firings after StopSession"), StoppedStats.AutoReapFiringCount, 0);
+			TestEqual(TEXT("0 leases after StopSession"), StoppedStats.ActivePackLeaseCount, 0);
+		});
+
+		It("detects UE passive StartRunningNullDevice fallback and recovery in diagnostics", [this]()
+		{
+			// Part A: Verify the member-pointer probe directly against UE's real IAudioMixerPlatformInterface layout.
+			struct FFakeMixerPlatform final : Audio::IAudioMixerPlatformInterface
+			{
+				void SetNullDeviceFlag(bool bEnabled) { bIsUsingNullDevice = bEnabled; }
+				virtual FString GetPlatformApi() const override { return TEXT("Fake"); }
+				virtual bool InitializeHardware() override { return true; }
+				virtual bool TeardownHardware() override { return true; }
+				virtual bool IsInitialized() const override { return true; }
+				virtual bool GetOutputDeviceInfo(const uint32, Audio::FAudioPlatformDeviceInfo&) override { return false; }
+				virtual FAudioPlatformSettings GetPlatformSettings() const override { return FAudioPlatformSettings(); }
+				virtual bool OpenAudioStream(const Audio::FAudioMixerOpenStreamParams&) override { return false; }
+				virtual bool CloseAudioStream() override { return true; }
+				virtual bool StartAudioStream() override { return false; }
+				virtual bool StopAudioStream() override { return true; }
+				virtual Audio::FAudioPlatformDeviceInfo GetPlatformDeviceInfo() const override { return Audio::FAudioPlatformDeviceInfo(); }
+				virtual FString GetDefaultDeviceName() override { return FString(); }
+			};
+
+			FFakeMixerPlatform FakePlatform;
+			TestFalse(TEXT("null platform pointer reports false"), HarkenIsMixerPlatformUsingNullDevice(nullptr));
+			TestFalse(TEXT("fresh IAudioMixerPlatformInterface reports bIsUsingNullDevice=false"),
+				HarkenIsMixerPlatformUsingNullDevice(&FakePlatform));
+			FakePlatform.SetNullDeviceFlag(true);
+			TestTrue(TEXT("probe detects IAudioMixerPlatformInterface::bIsUsingNullDevice=true"),
+				HarkenIsMixerPlatformUsingNullDevice(&FakePlatform));
+			FakePlatform.SetNullDeviceFlag(false);
+			TestFalse(TEXT("probe detects recovery to bIsUsingNullDevice=false"),
+				HarkenIsMixerPlatformUsingNullDevice(&FakePlatform));
+
+			// Part B: Verify subsystem Tick transitions OutputMode between AudioMixer and UeNullFallback without failing the session.
+			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			{
+				AddInfo(TEXT("No active Unreal audio device (-nosound); skipping live AudioMixer passive fallback transition check."));
+				return;
+			}
+
+			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
+			TestGameInstance->AddToRoot();
+			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
+			Subsystem->AddToRoot();
+			bool bSimulatedUeNull = false;
+			Subsystem->SetNullAudioModeOverride(false);
+			Subsystem->SetUeNullDeviceProbeOverride([&bSimulatedUeNull](FAudioDevice*) { return bSimulatedUeNull; });
+			ON_SCOPE_EXIT
+			{
+				Subsystem->StopSession();
+				Subsystem->SetUeNullDeviceProbeOverride(nullptr);
+				Subsystem->SetNullAudioModeOverride(TOptional<bool>());
+				Subsystem->RemoveFromRoot();
+				TestGameInstance->RemoveFromRoot();
+			};
+
+			FString Error;
+			if (!TestTrue(TEXT("StartSession succeeded for passive NullDevice test"), Subsystem->StartSession(Error)))
+			{
+				AddError(Error);
+				return;
+			}
+
+			FHarkenOutputStats Stats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("normal session starts in AudioMixer mode"), Stats.OutputMode, EHarkenOutputMode::AudioMixer);
+			TestFalse(TEXT("normal session starts with bUeUsingNullDevice=false"), Stats.bUeUsingNullDevice);
+			TestFalse(TEXT("normal session starts with bNullAudioCommandLineActive=false"), Stats.bNullAudioCommandLineActive);
+
+			bSimulatedUeNull = true;
+			FTSTicker::GetCoreTicker().Tick(0.016f);
+			Stats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("session stays Running on passive UE NullDevice fallback"),
+				Stats.SessionState, EHarkenSessionState::Running);
+			TestEqual(TEXT("OutputMode transitions to UeNullFallback"),
+				Stats.OutputMode, EHarkenOutputMode::UeNullFallback);
+			TestTrue(TEXT("bUeUsingNullDevice reports true"), Stats.bUeUsingNullDevice);
+			TestFalse(TEXT("passive fallback is distinct from command-line Null mode"), Stats.bNullAudioCommandLineActive);
+
+			bSimulatedUeNull = false;
+			FTSTicker::GetCoreTicker().Tick(0.016f);
+			Stats = Subsystem->GetOutputStats();
+			TestEqual(TEXT("OutputMode recovers to AudioMixer"), Stats.OutputMode, EHarkenOutputMode::AudioMixer);
+			TestFalse(TEXT("bUeUsingNullDevice clears on recovery"), Stats.bUeUsingNullDevice);
 		});
 	});
 }

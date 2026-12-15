@@ -4,13 +4,16 @@
 #include "CoreMinimal.h"
 #include "HarkenAssets.h"
 #include "HarkenTypes.h"
+#include "Misc/Optional.h"
 #include "Subsystems/GameInstanceSubsystem.h"
+#include "Templates/Function.h"
 
 #include <atomic>
 
 #include "HarkenSubsystem.generated.h"
 
 class FAudioDevice;
+class FHarkenNullPullThread;
 class FHarkenUpdateThread;
 class UAudioComponent;
 class UHarkenOutputSound;
@@ -39,6 +42,15 @@ enum class EHarkenContentState : uint8
 	Failed,
 };
 
+UENUM(BlueprintType)
+enum class EHarkenOutputMode : uint8
+{
+	None,
+	AudioMixer,
+	CommandLineNull,
+	UeNullFallback,
+};
+
 USTRUCT(BlueprintType)
 struct FHarkenOutputStats
 {
@@ -46,6 +58,9 @@ struct FHarkenOutputStats
 
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") EHarkenSessionState SessionState = EHarkenSessionState::Stopped;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") EHarkenContentState ContentState = EHarkenContentState::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") EHarkenOutputMode OutputMode = EHarkenOutputMode::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") bool bNullAudioCommandLineActive = false;
+	UPROPERTY(BlueprintReadOnly, Category = "Harken") bool bUeUsingNullDevice = false;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 SessionGeneration = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") int32 AudioDeviceId = 0;
 	UPROPERTY(BlueprintReadOnly, Category = "Harken") FString ContentDirectory;
@@ -102,6 +117,15 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Harken")
 	static FString GetDefaultPlatformDirectoryName();
+
+	// True when the process was launched with -HarkenNullAudio (self-paced null pull output without a physical device).
+	UFUNCTION(BlueprintPure, Category = "Harken")
+	static bool IsNullAudioCommandLineEnabled();
+
+	// C++-only overrides used by automated tests to exercise null-audio mode and UE passive NullDevice transitions
+	// deterministically without mutating the process command line or unplugging hardware.
+	void SetNullAudioModeOverride(TOptional<bool> InOverride);
+	void SetUeNullDeviceProbeOverride(TFunction<bool(FAudioDevice*)> InProbe);
 
 	// Composes an explicit publication directory (<RootDirectory>/<Platform>[/<Language>]).
 	UFUNCTION(BlueprintPure, Category = "Harken|Content")
@@ -369,6 +393,8 @@ private:
 	void CleanupWorldResources(UWorld* World);
 	void OnWorldBeginTearDown(UWorld* World);
 	void UpdateListenerFromAudioDevice(FAudioDevice* Device);
+	void UpdateUeNullDeviceState(FAudioDevice* Device);
+	bool ShouldUseNullAudioMode() const;
 	void ClearAllTrackedResourcesInCore();
 	bool RequireRunning(FString& OutError) const;
 	// Refuses before taking the Core lock: nothing can be addressed until content is activated.
@@ -397,9 +423,14 @@ private:
 	FDelegateHandle BackgroundHandle;
 	FDelegateHandle ForegroundHandle;
 	FDelegateHandle WorldTearDownHandle;
+	TUniquePtr<FHarkenNullPullThread> NullPullThread;
 	TUniquePtr<FHarkenUpdateThread> UpdateThread;
 	EHarkenSessionState State = EHarkenSessionState::Stopped;
 	EHarkenContentState ContentState = EHarkenContentState::None;
+	bool bNullAudioActive = false;
+	bool bUeUsingNullDevice = false;
+	TOptional<bool> NullAudioModeOverride;
+	TFunction<bool(FAudioDevice*)> UeNullDeviceProbeOverride;
 	bool bCoreInitialized = false;
 	bool bDeinitializing = false;
 	bool bHostSuspended = false;

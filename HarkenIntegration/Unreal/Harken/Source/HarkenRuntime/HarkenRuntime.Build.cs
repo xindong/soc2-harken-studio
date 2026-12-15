@@ -9,7 +9,7 @@ public class HarkenRuntime : ModuleRules
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
 		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
-		PrivateDependencyModuleNames.AddRange(new[] { "AudioMixer", "AudioExtensions", "Json", "Projects" });
+		PrivateDependencyModuleNames.AddRange(new[] { "AudioMixer", "AudioMixerCore", "AudioExtensions", "Json", "Projects" });
 
 		string EngineSource = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../../../HarkenEngine/Source"));
 		PrivateIncludePaths.Add(Path.Combine(EngineSource, "Core/api/include"));

@@ -3,6 +3,8 @@
 #include "Async/Async.h"
 #include "AudioDevice.h"
 #include "AudioDeviceManager.h"
+#include "AudioMixer.h"
+#include "AudioMixerDevice.h"
 #include "AudioThread.h"
 #include "Components/AudioComponent.h"
 #include "Engine/Engine.h"
@@ -17,7 +19,9 @@
 #include "HarkenPackInspection.h"
 #include "HarkenSpatial.h"
 #include "HarkenUpdateThread.h"
+#include "Misc/CommandLine.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
@@ -30,6 +34,35 @@ TWeakObjectPtr<UHarkenSubsystem> GActiveSession;
 
 constexpr double kStreamRegisterTimeoutSeconds = 5.0;
 constexpr float kStreamPollIntervalSeconds = 0.002f;
+constexpr int32 kNullAudioSampleRate = 48000;
+constexpr int32 kNullAudioPullFrames = 512;
+
+// UE 5.8 exposes IAudioMixerPlatformInterface::bIsUsingNullDevice only as protected; use a standard
+// pointer-to-base-member probe so Harken can detect passive StartRunningNullDevice() fallback
+// without modifying Unreal Engine source.
+struct FHarkenNullDeviceMemberProbe : Audio::IAudioMixerPlatformInterface
+{
+	static bool Read(const Audio::IAudioMixerPlatformInterface* Platform)
+	{
+		if (Platform == nullptr)
+		{
+			return false;
+		}
+		constexpr FThreadSafeBool Audio::IAudioMixerPlatformInterface::* Member =
+			&FHarkenNullDeviceMemberProbe::bIsUsingNullDevice;
+		return static_cast<bool>(Platform->*Member);
+	}
+};
+
+bool IsAudioDeviceUsingNullOutput(FAudioDevice* Device)
+{
+	if (Device == nullptr)
+	{
+		return false;
+	}
+	const Audio::FMixerDevice* MixerDevice = static_cast<const Audio::FMixerDevice*>(Device);
+	return HarkenIsMixerPlatformUsingNullDevice(MixerDevice->GetAudioMixerPlatform());
+}
 
 bool ParseNativeObjectId(const FString& Text, VnObjectId& OutId)
 {
@@ -257,6 +290,55 @@ FString UHarkenSubsystem::GetDefaultPlatformDirectoryName()
 #endif
 }
 
+bool HarkenIsMixerPlatformUsingNullDevice(const Audio::IAudioMixerPlatformInterface* Platform)
+{
+	return FHarkenNullDeviceMemberProbe::Read(Platform);
+}
+
+bool UHarkenSubsystem::IsNullAudioCommandLineEnabled()
+{
+	return FParse::Param(FCommandLine::Get(), TEXT("HarkenNullAudio"));
+}
+
+void UHarkenSubsystem::SetNullAudioModeOverride(TOptional<bool> InOverride)
+{
+	NullAudioModeOverride = InOverride;
+}
+
+void UHarkenSubsystem::SetUeNullDeviceProbeOverride(TFunction<bool(FAudioDevice*)> InProbe)
+{
+	UeNullDeviceProbeOverride = MoveTemp(InProbe);
+}
+
+bool UHarkenSubsystem::ShouldUseNullAudioMode() const
+{
+	return NullAudioModeOverride.IsSet() ? NullAudioModeOverride.GetValue() : IsNullAudioCommandLineEnabled();
+}
+
+void UHarkenSubsystem::UpdateUeNullDeviceState(FAudioDevice* Device)
+{
+	const bool bObservedNull = UeNullDeviceProbeOverride
+		? UeNullDeviceProbeOverride(Device)
+		: IsAudioDeviceUsingNullOutput(Device);
+	if (bObservedNull == bUeUsingNullDevice)
+	{
+		return;
+	}
+	bUeUsingNullDevice = bObservedNull;
+	if (bUeUsingNullDevice)
+	{
+		UE_LOG(LogHarken, Warning,
+			TEXT("Unreal AudioMixer fell back to NullDevice on AudioDevice %u (no physical audio output; Harken session %d continues rendering silently)."),
+			SessionDeviceId, Generation);
+	}
+	else
+	{
+		UE_LOG(LogHarken, Display,
+			TEXT("Unreal AudioMixer recovered physical audio output on AudioDevice %u for Harken session %d."),
+			SessionDeviceId, Generation);
+	}
+}
+
 bool UHarkenSubsystem::ResolvePublicationDirectory(const FString& RootDirectory, const FString& PlatformOverride,
 	const FString& Language, FString& OutDirectory, FString& OutError)
 {
@@ -294,7 +376,9 @@ bool UHarkenSubsystem::StartSession(FString& OutError)
 	const bool bSucceeded = StartSessionInternal(OutError);
 	if (bSucceeded)
 	{
-		UE_LOG(LogHarken, Log, TEXT("Session %d started: %d Hz, %d channels, block %d frames, lead %d blocks."), Generation, SessionSampleRate, SessionChannels, SessionBlockFrames, LeadBlocks);
+		UE_LOG(LogHarken, Log, TEXT("Session %d started (%s): %d Hz, %d channels, block %d frames, lead %d blocks."),
+			Generation, bNullAudioActive ? TEXT("NullAudio") : TEXT("AudioMixer"),
+			SessionSampleRate, SessionChannels, SessionBlockFrames, LeadBlocks);
 	}
 	else
 	{
@@ -333,29 +417,35 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 		return false;
 	}
 
+	const bool bUseNullAudio = ShouldUseNullAudioMode();
 	FAudioDeviceHandle Device;
-	if (const UGameInstance* GameInstance = GetGameInstance())
+	if (!bUseNullAudio)
 	{
-		if (const UWorld* World = GameInstance->GetWorld())
+		if (const UGameInstance* GameInstance = GetGameInstance())
 		{
-			Device = World->GetAudioDevice();
+			if (const UWorld* World = GameInstance->GetWorld())
+			{
+				Device = World->GetAudioDevice();
+			}
 		}
-	}
-	if (!Device.IsValid() && GEngine != nullptr)
-	{
-		Device = GEngine->GetMainAudioDevice();
-	}
-	if (!Device.IsValid())
-	{
-		OutError = TEXT("No Unreal audio device is available.");
-		State = EHarkenSessionState::Failed;
-		return false;
+		if (!Device.IsValid() && GEngine != nullptr)
+		{
+			Device = GEngine->GetMainAudioDevice();
+		}
+		if (!Device.IsValid())
+		{
+			OutError = TEXT("No Unreal audio device is available.");
+			State = EHarkenSessionState::Failed;
+			return false;
+		}
 	}
 
 	VnConfig Config{};
 	Config.structSize = sizeof(Config);
 	Config.deviceMode = VN_DEVICE_HOST;
-	Config.sampleRate = static_cast<uint32>(Device->GetSampleRate());
+	Config.sampleRate = bUseNullAudio
+		? static_cast<uint32>(kNullAudioSampleRate)
+		: static_cast<uint32>(Device->GetSampleRate());
 	Config.mixChannelLayout = VN_CHANNEL_LAYOUT_STEREO;
 	Config.deviceChannelLayout = VN_CHANNEL_LAYOUT_STEREO;
 	Config.scheduleLeadBlocks = static_cast<uint32>(FMath::Max(LeadBlocks, 0));
@@ -386,7 +476,9 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	SessionSampleRate = static_cast<int32>(Format.sampleRate);
 	SessionChannels = static_cast<int32>(Format.channelCount);
 	SessionBlockFrames = static_cast<int32>(Format.blockFrames);
-	SessionDeviceId = Device.GetDeviceID();
+	SessionDeviceId = bUseNullAudio ? 0u : Device.GetDeviceID();
+	bNullAudioActive = bUseNullAudio;
+	bUeUsingNullDevice = false;
 
 	++Generation;
 	ContentState = EHarkenContentState::None;
@@ -408,28 +500,43 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	Gate->Generation = Generation;
 	Gate->SessionSampleRate = SessionSampleRate;
 
-	OutputSound = NewObject<UHarkenOutputSound>(this);
-	OutputSound->Configure(SessionSampleRate, SessionChannels, Gate);
+	if (bUseNullAudio)
+	{
+		NullPullThread = MakeUnique<FHarkenNullPullThread>(
+			Gate.ToSharedRef(), SessionSampleRate, SessionChannels, kNullAudioPullFrames);
+		if (!NullPullThread->IsRunning())
+		{
+			StopSession();
+			OutError = TEXT("The Harken null audio pull thread could not be created.");
+			State = EHarkenSessionState::Failed;
+			return false;
+		}
+	}
+	else
+	{
+		OutputSound = NewObject<UHarkenOutputSound>(this);
+		OutputSound->Configure(SessionSampleRate, SessionChannels, Gate);
 
-	// Outer must stay outside the GameInstance hierarchy: FMixerDevice::LoadSoundSubmix roots
-	// registered submixes, which would otherwise trip EndPlayMap's !IsRooted() assert on PIE stop.
-	HarkenSubmix = NewObject<USoundSubmix>(
-		GetTransientPackage(),
-		MakeUniqueObjectName(GetTransientPackage(), USoundSubmix::StaticClass(), TEXT("HarkenSubmix")),
-		RF_Transient);
-	Device->RegisterSoundSubmix(HarkenSubmix, true);
-	OutputSound->SoundSubmixObject = HarkenSubmix;
+		// Outer must stay outside the GameInstance hierarchy: FMixerDevice::LoadSoundSubmix roots
+		// registered submixes, which would otherwise trip EndPlayMap's !IsRooted() assert on PIE stop.
+		HarkenSubmix = NewObject<USoundSubmix>(
+			GetTransientPackage(),
+			MakeUniqueObjectName(GetTransientPackage(), USoundSubmix::StaticClass(), TEXT("HarkenSubmix")),
+			RF_Transient);
+		Device->RegisterSoundSubmix(HarkenSubmix, true);
+		OutputSound->SoundSubmixObject = HarkenSubmix;
 
-	OutputComponent = NewObject<UAudioComponent>(this);
-	OutputComponent->bAutoDestroy = false;
-	OutputComponent->bStopWhenOwnerDestroyed = false;
-	OutputComponent->bAllowSpatialization = false;
-	OutputComponent->bIsUISound = true;
-	OutputComponent->bAlwaysPlay = true;
-	OutputComponent->bIgnoreForFlushing = true;
-	OutputComponent->AudioDeviceID = Device.GetDeviceID();
-	OutputComponent->SetSound(OutputSound);
-	OutputComponent->Play();
+		OutputComponent = NewObject<UAudioComponent>(this);
+		OutputComponent->bAutoDestroy = false;
+		OutputComponent->bStopWhenOwnerDestroyed = false;
+		OutputComponent->bAllowSpatialization = false;
+		OutputComponent->bIsUISound = true;
+		OutputComponent->bAlwaysPlay = true;
+		OutputComponent->bIgnoreForFlushing = true;
+		OutputComponent->AudioDeviceID = Device.GetDeviceID();
+		OutputComponent->SetSound(OutputSound);
+		OutputComponent->Play();
+	}
 
 	bSawGameFrame = false;
 	MaxGameFrameMs = 0.0f;
@@ -448,7 +555,11 @@ bool UHarkenSubsystem::StartSessionInternal(FString& OutError)
 	GActiveSession = this;
 	State = EHarkenSessionState::Running;
 	RefreshOutputGate();
-	UpdateListenerFromAudioDevice(Device.GetAudioDevice());
+	if (!bUseNullAudio)
+	{
+		UpdateUeNullDeviceState(Device.GetAudioDevice());
+		UpdateListenerFromAudioDevice(Device.GetAudioDevice());
+	}
 	return true;
 }
 
@@ -526,6 +637,7 @@ void UHarkenSubsystem::StopSession()
 		Gate->Close();
 		Gate->bFinished.store(true, std::memory_order_relaxed);
 	}
+	NullPullThread.Reset();
 	if (OutputComponent != nullptr)
 	{
 		OutputComponent->Stop();
@@ -549,6 +661,9 @@ void UHarkenSubsystem::StopSession()
 	ResetActiveContentMetadata();
 	bHostSuspended = false;
 	bApplicationInBackground = false;
+	bNullAudioActive = false;
+	bUeUsingNullDevice = false;
+	SessionDeviceId = 0;
 	State = EHarkenSessionState::Stopped;
 	if (bWasLoading && !bDeinitializing)
 	{
@@ -1095,6 +1210,13 @@ bool UHarkenSubsystem::Tick(float DeltaSeconds)
 				? FString::Printf(TEXT("The audio generator sample rate %d Hz does not match the session rate %d Hz."), Gate->GeneratorSampleRate.load(std::memory_order_relaxed), SessionSampleRate)
 				: FString::Printf(TEXT("Vn_RenderHostOutput failed with %d."), Gate->FaultResult.load(std::memory_order_relaxed)));
 		}
+		else if (bNullAudioActive)
+		{
+			if (State == EHarkenSessionState::Running)
+			{
+				RunMaintenancePass();
+			}
+		}
 		else
 		{
 			FAudioDeviceHandle Device = GEngine != nullptr && GEngine->GetAudioDeviceManager() != nullptr
@@ -1110,10 +1232,14 @@ bool UHarkenSubsystem::Tick(float DeltaSeconds)
 			{
 				FailSession(FString::Printf(TEXT("The audio device sample rate changed from %d Hz."), SessionSampleRate));
 			}
-			else if (State == EHarkenSessionState::Running)
+			else
 			{
-				RunMaintenancePass();
-				UpdateListenerFromAudioDevice(Device.GetAudioDevice());
+				UpdateUeNullDeviceState(Device.GetAudioDevice());
+				if (State == EHarkenSessionState::Running)
+				{
+					RunMaintenancePass();
+					UpdateListenerFromAudioDevice(Device.GetAudioDevice());
+				}
 			}
 		}
 	}
@@ -3006,6 +3132,24 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	FHarkenOutputStats Stats;
 	Stats.SessionState = State;
 	Stats.ContentState = ContentState;
+	Stats.bNullAudioCommandLineActive = bNullAudioActive;
+	Stats.bUeUsingNullDevice = bUeUsingNullDevice;
+	if (State == EHarkenSessionState::Stopped || State == EHarkenSessionState::Refused)
+	{
+		Stats.OutputMode = EHarkenOutputMode::None;
+	}
+	else if (bNullAudioActive)
+	{
+		Stats.OutputMode = EHarkenOutputMode::CommandLineNull;
+	}
+	else if (bUeUsingNullDevice)
+	{
+		Stats.OutputMode = EHarkenOutputMode::UeNullFallback;
+	}
+	else
+	{
+		Stats.OutputMode = EHarkenOutputMode::AudioMixer;
+	}
 	Stats.SessionGeneration = Generation;
 	Stats.AudioDeviceId = static_cast<int32>(SessionDeviceId);
 	Stats.ContentDirectory = ContentDirectory;

@@ -285,7 +285,8 @@ void FHarkenUfsSpec::Define()
 	{
 		It("reports missing companion, orphan companion, incompatible version, corrupt pack, and UFS stream media errors", [this]()
 		{
-			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			if (!UHarkenSubsystem::IsNullAudioCommandLineEnabled()
+				&& (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid()))
 			{
 				AddWarning(TEXT("Skipping subsystem runtime checks because no Unreal audio device is active."));
 				return;
@@ -420,7 +421,8 @@ void FHarkenUfsSpec::Define()
 				return;
 			}
 
-			if (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid())
+			if (!UHarkenSubsystem::IsNullAudioCommandLineEnabled()
+				&& (GEngine == nullptr || !GEngine->GetMainAudioDevice().IsValid()))
 			{
 				AddWarning(TEXT("Skipping staged UFS sample activation because no Unreal audio device is active."));
 				return;
