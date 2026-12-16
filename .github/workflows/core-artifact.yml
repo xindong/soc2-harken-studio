@@ -111,6 +111,8 @@ jobs:
                 *) echo "::error file=$source::missing $required_arch slice; found: $archs"; exit 1 ;;
               esac
             done
+            codesign --force --sign - --timestamp=none "$source"
+            codesign --verify --strict "$source"
           done
 
       - name: Record Runtime build inputs
