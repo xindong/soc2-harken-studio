@@ -22,6 +22,15 @@ public:
 	bool IsRunning() const { return Thread != nullptr; }
 	int64 UpdateCalls() const { return Calls.load(std::memory_order_relaxed); }
 	float MaxIntervalMs() const { return MaxInterval.load(std::memory_order_relaxed); }
+	float AvgIntervalMs() const
+	{
+		const int64 Samples = IntervalSamples.load(std::memory_order_relaxed);
+		if (Samples <= 0)
+		{
+			return 0.0f;
+		}
+		return static_cast<float>(static_cast<double>(TotalIntervalMicros.load(std::memory_order_relaxed)) / (static_cast<double>(Samples) * 1000.0));
+	}
 
 private:
 	const FHarkenNative* Native;
@@ -31,4 +40,6 @@ private:
 	std::atomic<bool> bStopRequested{false};
 	std::atomic<int64> Calls{0};
 	std::atomic<float> MaxInterval{0.0f};
+	std::atomic<int64> IntervalSamples{0};
+	std::atomic<int64> TotalIntervalMicros{0};
 };

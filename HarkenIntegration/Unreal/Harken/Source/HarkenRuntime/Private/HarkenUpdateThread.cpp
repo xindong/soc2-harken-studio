@@ -42,7 +42,10 @@ uint32 FHarkenUpdateThread::Run()
 			const double Now = FPlatformTime::Seconds();
 			if (Calls.load(std::memory_order_relaxed) > 0)
 			{
-				const float Interval = static_cast<float>((Now - Last) * 1000.0);
+				const double IntervalSecondsMeasured = FMath::Max(Now - Last, 0.0);
+				const float Interval = static_cast<float>(IntervalSecondsMeasured * 1000.0);
+				TotalIntervalMicros.fetch_add(static_cast<int64>(IntervalSecondsMeasured * 1000000.0), std::memory_order_relaxed);
+				IntervalSamples.fetch_add(1, std::memory_order_relaxed);
 				if (Interval > MaxInterval.load(std::memory_order_relaxed))
 				{
 					MaxInterval.store(Interval, std::memory_order_relaxed);

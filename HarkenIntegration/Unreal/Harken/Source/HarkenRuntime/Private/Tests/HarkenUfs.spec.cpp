@@ -7,6 +7,7 @@
 #include "Dom/JsonObject.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
+#include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/AutomationTest.h"
@@ -16,9 +17,67 @@
 #include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "UObject/WeakObjectPtr.h"
 
 namespace
 {
+struct FHarkenScopedYieldExistingSession
+{
+	TWeakObjectPtr<UHarkenSubsystem> ExistingSubsystem;
+	FString SavedContentDirectory;
+	bool bWasSuspended = false;
+
+	FHarkenScopedYieldExistingSession()
+	{
+		if (GEngine == nullptr)
+		{
+			return;
+		}
+		for (const FWorldContext& Context : GEngine->GetWorldContexts())
+		{
+			if (Context.WorldType != EWorldType::Game && Context.WorldType != EWorldType::PIE)
+			{
+				continue;
+			}
+			UHarkenSubsystem* Candidate = UHarkenSubsystem::Get(Context.World());
+			if (Candidate == nullptr)
+			{
+				continue;
+			}
+			const EHarkenSessionState State = Candidate->GetSessionState();
+			if (State == EHarkenSessionState::Running || State == EHarkenSessionState::Suspended)
+			{
+				ExistingSubsystem = Candidate;
+				bWasSuspended = (State == EHarkenSessionState::Suspended);
+				SavedContentDirectory = Candidate->GetOutputStats().ContentDirectory;
+				Candidate->StopSession();
+				break;
+			}
+		}
+	}
+
+	~FHarkenScopedYieldExistingSession()
+	{
+		UHarkenSubsystem* Candidate = ExistingSubsystem.Get();
+		if (Candidate == nullptr)
+		{
+			return;
+		}
+		FString RestoreError;
+		if (Candidate->StartSession(RestoreError))
+		{
+			if (!SavedContentDirectory.IsEmpty())
+			{
+				Candidate->ActivatePackDirectory(SavedContentDirectory, RestoreError);
+			}
+			if (bWasSuspended)
+			{
+				Candidate->SuspendSession();
+			}
+		}
+	}
+};
+
 constexpr uint64 kFnv1a64OffsetBasis = 14695981039346656037ull;
 constexpr uint64 kFnv1a64Prime = 1099511628211ull;
 
@@ -355,6 +414,7 @@ void FHarkenUfsSpec::Define()
 			AddExpectedError(TEXT("ActivatePackDirectory failed:"), EAutomationExpectedErrorFlags::Contains, 4);
 			AddExpectedError(TEXT("RegisterStreamMedia failed:"), EAutomationExpectedErrorFlags::Contains, 3);
 
+			FHarkenScopedYieldExistingSession YieldExistingSession;
 			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
 			TestGameInstance->AddToRoot();
 			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);
@@ -488,6 +548,7 @@ void FHarkenUfsSpec::Define()
 				return;
 			}
 
+			FHarkenScopedYieldExistingSession YieldExistingSession;
 			UGameInstance* TestGameInstance = NewObject<UGameInstance>(GEngine);
 			TestGameInstance->AddToRoot();
 			UHarkenSubsystem* Subsystem = NewObject<UHarkenSubsystem>(TestGameInstance);

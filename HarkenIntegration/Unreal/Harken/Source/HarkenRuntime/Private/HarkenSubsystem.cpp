@@ -3615,6 +3615,7 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 	if (UpdateThread.IsValid())
 	{
 		Stats.UpdateCalls = UpdateThread->UpdateCalls();
+		Stats.AvgUpdateIntervalMs = UpdateThread->AvgIntervalMs();
 		Stats.MaxUpdateIntervalMs = UpdateThread->MaxIntervalMs();
 	}
 	if (Gate.IsValid())
@@ -3629,6 +3630,8 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 		Stats.MaxRequestFrames = Gate->MaxRequestFrames.load(std::memory_order_relaxed);
 		Stats.MinRequestFrames = Stats.RenderCalls > 0 ? Gate->MinRequestFrames.load(std::memory_order_relaxed) : 0;
 		Stats.LastRenderMicros = Gate->LastRenderMicros.load(std::memory_order_relaxed);
+		Stats.AvgRenderMicros = Gate->ComputeAvgRenderMicros();
+		Stats.P99RenderMicros = Gate->ComputeP99RenderMicros();
 		Stats.MaxRenderMicros = Gate->MaxRenderMicros.load(std::memory_order_relaxed);
 	}
 	if (bCoreInitialized && Native != nullptr && Native->CaptureSnapshot != nullptr)
@@ -3655,6 +3658,13 @@ FHarkenOutputStats UHarkenSubsystem::GetOutputStats() const
 				Stats.DeadlineMissQuanta = static_cast<int64>(Snapshot->deadlineMissQuanta);
 				Stats.LateConsumedEvents = static_cast<int64>(Snapshot->lateConsumedEvents);
 				Stats.NotificationDrops = static_cast<int64>(Snapshot->notificationDropCount);
+				Stats.CoreAudioCpuLastUs = static_cast<int32>(Snapshot->audioCpuLastUs);
+				Stats.CoreAudioCpuPeakUs = static_cast<int32>(Snapshot->audioCpuPeakUs);
+				Stats.CoreUpdateCpuLastUs = static_cast<int32>(Snapshot->updateCpuLastUs);
+				Stats.CoreUpdateCpuPeakUs = static_cast<int32>(Snapshot->updateCpuPeakUs);
+				Stats.CoreArenaHighWaterBytes = static_cast<int64>(Snapshot->arenaHighWaterBytes);
+				Stats.ActiveVoiceCount = static_cast<int32>(Snapshot->activeVoiceCount);
+				Stats.VoiceHighWater = static_cast<int32>(Snapshot->voiceHighWater);
 			}
 		}
 	}

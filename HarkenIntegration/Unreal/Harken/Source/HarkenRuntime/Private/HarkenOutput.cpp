@@ -20,6 +20,94 @@ void StoreMax(std::atomic<int32>& Target, int32 Value)
 	int32 Current = Target.load(std::memory_order_relaxed);
 	while (Value > Current && !Target.compare_exchange_weak(Current, Value, std::memory_order_relaxed)) {}
 }
+
+int32 RenderMicrosToBucket(int32 Micros)
+{
+	if (Micros <= 0)
+	{
+		return 0;
+	}
+	if (Micros < 2000)
+	{
+		return Micros / 10; // 0..199: 10 us buckets covering [0, 2000) us
+	}
+	if (Micros < 10000)
+	{
+		return 200 + (Micros - 2000) / 200; // 200..239: 200 us buckets covering [2000, 10000) us
+	}
+	if (Micros < 40000)
+	{
+		return 240 + (Micros - 10000) / 2000; // 240..254: 2000 us buckets covering [10000, 40000) us
+	}
+	return FHarkenOutputGate::RenderHistogramBuckets - 1; // 255: >= 40000 us overflow
+}
+
+int32 BucketUpperBoundMicros(int32 Bucket)
+{
+	if (Bucket < 200)
+	{
+		return (Bucket + 1) * 10;
+	}
+	if (Bucket < 240)
+	{
+		return 2000 + (Bucket - 200 + 1) * 200;
+	}
+	if (Bucket < 255)
+	{
+		return 10000 + (Bucket - 240 + 1) * 2000;
+	}
+	return 40000;
+}
+}
+
+FHarkenOutputGate::FHarkenOutputGate()
+{
+	for (int32 Index = 0; Index < RenderHistogramBuckets; ++Index)
+	{
+		RenderMicrosHistogram[Index].store(0, std::memory_order_relaxed);
+	}
+}
+
+float FHarkenOutputGate::ComputeAvgRenderMicros() const
+{
+	const int64 Calls = RenderCalls.load(std::memory_order_relaxed);
+	if (Calls <= 0)
+	{
+		return 0.0f;
+	}
+	return static_cast<float>(static_cast<double>(TotalRenderMicros.load(std::memory_order_relaxed)) / static_cast<double>(Calls));
+}
+
+int32 FHarkenOutputGate::ComputeP99RenderMicros() const
+{
+	uint64 Total = 0;
+	uint64 Counts[RenderHistogramBuckets];
+	for (int32 Index = 0; Index < RenderHistogramBuckets; ++Index)
+	{
+		Counts[Index] = RenderMicrosHistogram[Index].load(std::memory_order_relaxed);
+		Total += Counts[Index];
+	}
+	if (Total == 0)
+	{
+		return 0;
+	}
+	const uint64 Target = (Total * 99u + 99u) / 100u;
+	uint64 Cumulative = 0;
+	const int32 ObservedMax = MaxRenderMicros.load(std::memory_order_relaxed);
+	for (int32 Index = 0; Index < RenderHistogramBuckets; ++Index)
+	{
+		Cumulative += Counts[Index];
+		if (Cumulative >= Target)
+		{
+			if (Index == RenderHistogramBuckets - 1)
+			{
+				return ObservedMax;
+			}
+			const int32 Upper = BucketUpperBoundMicros(Index);
+			return ObservedMax > 0 ? FMath::Min(Upper, ObservedMax) : Upper;
+		}
+	}
+	return ObservedMax;
 }
 
 void FHarkenOutputGate::Close()
@@ -51,6 +139,8 @@ int32 FHarkenOutputGate::RenderBlock(float* OutAudio, int32 NumSamples, int32 Nu
 		StoreMax(MaxRequestFrames, Frames);
 		LastRenderMicros.store(Micros, std::memory_order_relaxed);
 		StoreMax(MaxRenderMicros, Micros);
+		TotalRenderMicros.fetch_add(FMath::Max(Micros, 0), std::memory_order_relaxed);
+		RenderMicrosHistogram[RenderMicrosToBucket(Micros)].fetch_add(1, std::memory_order_relaxed);
 		if (Result == VN_OK)
 		{
 			RenderedSamples = Frames * NumChannels;

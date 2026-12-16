@@ -44,12 +44,18 @@ struct FHarkenOutputGate
 	std::atomic<int32> MaxRequestFrames{0};
 	std::atomic<int32> LastRenderMicros{0};
 	std::atomic<int32> MaxRenderMicros{0};
+	std::atomic<int64> TotalRenderMicros{0};
+	static constexpr int32 RenderHistogramBuckets = 256;
+	std::atomic<uint64> RenderMicrosHistogram[RenderHistogramBuckets];
 	std::atomic<int32> GeneratorSampleRate{0};
 	std::atomic<int32> GeneratorChannels{0};
 	std::atomic<int32> GeneratorFramesPerCallback{0};
 
+	FHarkenOutputGate();
 	void Close();
 	int32 RenderBlock(float* OutAudio, int32 NumSamples, int32 NumChannels);
+	float ComputeAvgRenderMicros() const;
+	int32 ComputeP99RenderMicros() const;
 };
 
 // Self-paced null audio pull thread used when explicit -HarkenNullAudio mode is enabled:

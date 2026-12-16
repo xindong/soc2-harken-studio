@@ -832,6 +832,12 @@ void FHarkenContentSpec::Define()
 			TestEqual(TEXT("0 late events in Null mode"), RenderStats.LateConsumedEvents, static_cast<int64>(0));
 			TestEqual(TEXT("0 notification drops in Null mode"), RenderStats.NotificationDrops, static_cast<int64>(0));
 			TestTrue(TEXT("no error in Null mode"), RenderStats.LastError.IsEmpty());
+			TestTrue(TEXT("AvgRenderMicros populated in Null mode"), RenderStats.AvgRenderMicros >= 0.0f);
+			TestTrue(TEXT("P99RenderMicros bounded by MaxRenderMicros"),
+				RenderStats.P99RenderMicros >= 0 && RenderStats.P99RenderMicros <= RenderStats.MaxRenderMicros);
+			TestTrue(TEXT("AvgUpdateIntervalMs populated and bounded by MaxUpdateIntervalMs"),
+				RenderStats.AvgUpdateIntervalMs > 0.0f
+					&& RenderStats.AvgUpdateIntervalMs <= RenderStats.MaxUpdateIntervalMs + 0.01f);
 
 			FHarkenFiringInfo FiringInfo;
 			TestTrue(TEXT("QueryActionFiring succeeds in Null mode"), Subsystem->QueryActionFiring(ExplicitFiring, FiringInfo, Error));
