@@ -15,11 +15,34 @@ public class HarkenRuntime : ModuleRules
 			PrivateDependencyModuleNames.Add("TargetPlatform");
 		}
 
-		string EngineSource = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../../../HarkenEngine/Source"));
-		PrivateIncludePaths.Add(Path.Combine(EngineSource, "Core/api/include"));
-		PrivateIncludePaths.Add(Path.Combine(EngineSource, "Development/include"));
-
+		ConfigureNativeHeaders();
 		StageNativeLibraries(Target);
+	}
+
+	private void ConfigureNativeHeaders()
+	{
+		string BundledIncludeDir = Path.Combine(PluginDirectory, "ThirdParty", "Harken", "Include");
+		if (File.Exists(Path.Combine(BundledIncludeDir, "harken", "Harken.h"))
+			&& File.Exists(Path.Combine(BundledIncludeDir, "harken", "HarkenDevelopment.h")))
+		{
+			PrivateIncludePaths.Add(BundledIncludeDir);
+			return;
+		}
+
+		string EngineSource = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../../../HarkenEngine/Source"));
+		string CoreIncludeDir = Path.Combine(EngineSource, "Core/api/include");
+		string DevIncludeDir = Path.Combine(EngineSource, "Development/include");
+		if (File.Exists(Path.Combine(CoreIncludeDir, "harken", "Harken.h"))
+			&& File.Exists(Path.Combine(DevIncludeDir, "harken", "HarkenDevelopment.h")))
+		{
+			PrivateIncludePaths.Add(CoreIncludeDir);
+			PrivateIncludePaths.Add(DevIncludeDir);
+			return;
+		}
+
+		throw new BuildException(
+			$"Harken C ABI headers not found. Checked '{BundledIncludeDir}' and '{EngineSource}'. "
+			+ "Place harken/Harken.h and harken/HarkenDevelopment.h under ThirdParty/Harken/Include/.");
 	}
 
 	private void StageNativeLibraries(ReadOnlyTargetRules Target)
