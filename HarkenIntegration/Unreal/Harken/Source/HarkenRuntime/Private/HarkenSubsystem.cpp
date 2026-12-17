@@ -247,6 +247,11 @@ EHarkenSeekState ToSeekState(VnActionSeekState State)
 
 UHarkenSubsystem::UHarkenSubsystem() = default;
 
+UHarkenSubsystem::UHarkenSubsystem(FVTableHelper& Helper)
+	: Super(Helper)
+{
+}
+
 UHarkenSubsystem::~UHarkenSubsystem() = default;
 
 UHarkenSubsystem* UHarkenSubsystem::Get(const UObject* WorldContextObject)

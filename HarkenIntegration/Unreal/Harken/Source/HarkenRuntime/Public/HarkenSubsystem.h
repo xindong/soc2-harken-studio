@@ -124,6 +124,8 @@ class HARKENRUNTIME_API UHarkenSubsystem : public UGameInstanceSubsystem
 
 public:
 	UHarkenSubsystem();
+	// Out-of-line so HarkenSubsystem.gen.cpp does not instantiate TUniquePtr destructors for forward-declared types.
+	UHarkenSubsystem(FVTableHelper& Helper);
 	virtual ~UHarkenSubsystem() override;
 
 	virtual void Deinitialize() override;
